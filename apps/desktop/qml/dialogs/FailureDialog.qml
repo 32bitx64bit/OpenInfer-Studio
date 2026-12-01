@@ -15,6 +15,7 @@ Dialog {
     signal retry()
     signal retrySafe()
     signal retryCpu()
+    signal openRuntimes()
 
     title: "Model failed to load"
     modal: true
@@ -138,6 +139,13 @@ Dialog {
             }
             Item { Layout.fillWidth: true }
             AppButton { text: "Close"; onClicked: root.close() }
+            AppButton {
+                visible: !!(root.report && root.report.classification
+                    && (root.report.classification.class === "unsupported-architecture"
+                        || root.report.classification.class === "runtime-too-old"))
+                text: "Upgrade runtime…"
+                onClicked: { root.openRuntimes(); root.close() }
+            }
             AppButton { text: "Try CPU fallback"; onClicked: { root.retryCpu(); root.close() } }
             AppButton { text: "Retry safe settings"; onClicked: { root.retrySafe(); root.close() } }
             AppButton { text: "Retry"; primary: true; onClicked: { root.retry(); root.close() } }
