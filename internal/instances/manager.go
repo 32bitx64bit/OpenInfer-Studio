@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openinfer/openinfer-studio/internal/diagnostics"
+	"github.com/openinfer/openinfer-studio/internal/gguf"
 	"github.com/openinfer/openinfer-studio/internal/models"
 	"github.com/openinfer/openinfer-studio/internal/processes"
 	"github.com/openinfer/openinfer-studio/internal/runtimes"
@@ -236,7 +237,53 @@ func (m *Manager) Preview(modelID string, s LoadSettings) (BuildResult, error) {
 	br.Resolutions = append([]Resolution{{
 		Setting: "Runtime", Auto: s.RuntimeID, Resolved: rt.ID + " (" + rt.Backend + ")",
 	}}, br.Resolutions...)
+	if loop := modelLoopInfo(mdl); loop != nil && loop.IsLooped {
+		br.Resolutions = append(br.Resolutions, Resolution{
+			Setting:  "Looped stack",
+			Auto:     "GGUF metadata",
+			Resolved: fmt.Sprintf("%d× core (L%d–L%d) → %d effective layers", loop.LoopCount, loop.CoreStart, maxU32(loop.CoreEnd, 1)-1, loop.EffectiveLayers),
+		})
+		if loop.MinRuntimeBuild > 0 && rt.BuildNumber > 0 && rt.BuildNumber < loop.MinRuntimeBuild {
+			br.Warnings = append(br.Warnings, fmt.Sprintf(
+				"looped architecture %q requires llama.cpp build b%d or newer (selected runtime is b%d)",
+				mdl.Architecture, loop.MinRuntimeBuild, rt.BuildNumber))
+		}
+		if s.CPUMoe || s.NCPUMoe > 0 {
+			br.Warnings = append(br.Warnings, fmt.Sprintf(
+				"offloading MoE experts to CPU on a %d× looped model multiplies per-token transfers and may destabilize some backends",
+				loop.LoopCount))
+		}
+		if s.FlashAttention == "off" {
+			br.Warnings = append(br.Warnings, "Flash Attention is strongly recommended for looped models because KV cache scales with effective depth")
+		}
+	}
 	return br, nil
+}
+
+func maxU32(a, b uint32) uint32 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func modelLoopInfo(mdl *models.Model) *gguf.LoopInfo {
+	if mdl == nil {
+		return nil
+	}
+	var meta struct {
+		Loop *gguf.LoopInfo `json:"loop"`
+	}
+	_ = json.Unmarshal(mdl.Metadata, &meta)
+	if meta.Loop != nil && meta.Loop.IsLooped {
+		return meta.Loop
+	}
+	if mdl.PrimaryPath != "" {
+		if md, err := gguf.ParseFile(mdl.PrimaryPath); err == nil && md.Loop != nil && md.Loop.IsLooped {
+			return md.Loop
+		}
+	}
+	return gguf.DetectLoop(mdl.Architecture, 0, nil)
 }
 
 // ResolveModelID maps a public model name (model ID, instance alias, or

@@ -77,8 +77,10 @@ type LoadSettings struct {
 	// (--reasoning-preserve). Nil = unset (defaults on when the GGUF
 	// template supports it); false disables.
 	ReasoningPreserve *bool             `json:"reasoning_preserve"`
-	RawArgs           string            `json:"raw_args"`      // expert: space-separated, validated, never shell
-	EnvOverrides      map[string]string `json:"env_overrides"` // allowlisted keys only
+	LoopCount         int               `json:"loop_count,omitempty"`           // optional runtime-advertised --n-loops / --loop-count override (0 = GGUF default)
+	EarlyExitThresh   float64           `json:"early_exit_threshold,omitempty"` // optional runtime-advertised --early-exit-threshold (0 = off)
+	RawArgs           string            `json:"raw_args"`                       // expert: space-separated, validated, never shell
+	EnvOverrides      map[string]string `json:"env_overrides"`                  // allowlisted keys only
 
 	// RuntimeID selects a specific installed llama-server build for this load.
 	// Empty = model pin, else global preferred. Not a llama-server flag.
@@ -473,6 +475,14 @@ func BuildArgs(s LoadSettings, modelPath, projectorPath string,
 	if s.ReasoningBudget != nil {
 		add("--reasoning-budget", strconv.Itoa(*s.ReasoningBudget))
 		res = append(res, Resolution{"Reasoning budget", "explicit", strconv.Itoa(*s.ReasoningBudget) + " tokens"})
+	}
+	if s.LoopCount > 0 {
+		addFirst([]string{strconv.Itoa(s.LoopCount)}, "--n-loops", "--loop-count")
+		res = append(res, Resolution{"Loop passes", "GGUF default", strconv.Itoa(s.LoopCount)})
+	}
+	if s.EarlyExitThresh > 0 {
+		add("--early-exit-threshold", strconv.FormatFloat(s.EarlyExitThresh, 'f', -1, 64))
+		res = append(res, Resolution{"Early exit threshold", "off", strconv.FormatFloat(s.EarlyExitThresh, 'f', -1, 64)})
 	}
 
 	// Expert raw arguments: the field is rejected wholesale if it contains

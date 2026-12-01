@@ -1,6 +1,9 @@
 package instances
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // Memory estimation for the load dialog. These are informed heuristics —
 // always displayed as estimates, never as guarantees.
@@ -41,7 +44,10 @@ type Estimate struct {
 	FitsGPU           bool    `json:"fits_gpu"`
 	FitsCPU           bool    `json:"fits_cpu"`
 	Fits              bool    `json:"fits"`
-	OffloadFraction   float64 `json:"offload_fraction"` // 0..1 of layers on GPU
+	OffloadFraction   float64 `json:"offload_fraction"`              // 0..1 of layers on GPU
+	PhysicalLayers    uint32  `json:"physical_layers,omitempty"`     // model block_count
+	EffectiveKVLayers uint32  `json:"effective_kv_layers,omitempty"` // total KV layer slots (expanded for looped models)
+	LoopKVBytes       int64   `json:"loop_kv_bytes,omitempty"`       // extra KV bytes from recurrent loop passes
 	Note              string  `json:"note"`
 }
 
@@ -65,6 +71,9 @@ type EstimateInput struct {
 	SSMStateSize          uint32
 	SSMInnerSize          uint32
 	EmbeddingLength       uint32
+	LoopStart             uint32 // inclusive physical layer index of loop core
+	LoopEnd               uint32 // exclusive physical layer index of loop core
+	LoopCount             uint32 // number of passes through [LoopStart, LoopEnd)
 	Ctx                   int
 	ModelContext          int // GGUF default when Ctx <= 0
 	CacheK                string
@@ -125,9 +134,12 @@ func EstimateMemory(in EstimateInput) Estimate {
 	}
 	est.ProjectorBytes = projector
 
-	kv, recurrent, kvNote := estimateKVCache(in, ctx, slots, valueDim)
+	kv, loopKV, recurrent, effKVLayers, kvNote := estimateKVCache(in, ctx, slots, valueDim)
 	est.KVCacheBytes = kv
+	est.LoopKVBytes = loopKV
 	est.RecurrentBytes = recurrent
+	est.PhysicalLayers = in.Layers
+	est.EffectiveKVLayers = effKVLayers
 	if kvNote != "" {
 		est.Note = kvNote
 	}
@@ -155,6 +167,11 @@ func EstimateMemory(in EstimateInput) Estimate {
 	}
 	if in.FlashAttention == "on" || in.FlashAttention == "auto" {
 		compute = compute * 85 / 100
+	}
+	if in.LoopCount > 1 {
+		// Looped cores execute multiple sequential graph passes per token and
+		// allocate recurrent gating/sconv scratch.
+		compute += int64(128<<20) * int64(in.LoopCount-1)
 	}
 	est.ComputeBytes = compute
 
@@ -316,20 +333,39 @@ func offloadFraction(in EstimateInput) float64 {
 	return float64(off) / float64(layers)
 }
 
-// estimateKVCache walks layers with SWA / hybrid / shared-KV awareness.
-func estimateKVCache(in EstimateInput, ctx, slots int, valueDim uint32) (kvBytes, recurrentBytes int64, note string) {
+// estimateKVCache walks layers with SWA / hybrid / shared-KV / looped-core awareness.
+func estimateKVCache(in EstimateInput, ctx, slots int, valueDim uint32) (kvBytes, loopKVBytes, recurrentBytes int64, effKVLayers uint32, note string) {
 	layers := int(in.Layers)
 	if layers <= 0 || in.HeadDim == 0 || (in.KVHeads == 0 && len(in.HeadCountKVLayers) == 0) {
 		// Fallback: ~128 KiB/token/slot at f16 — rough 7–13B GQA class.
 		per := float64(int64(128) << 10)
-		kvBytes = int64(float64(ctx*slots) * per * kvBytesPerElem(in.CacheK) / 2)
+		mult := 1.0
+		if in.LoopCount > 1 {
+			mult = float64(in.LoopCount)
+		}
+		kvBytes = int64(float64(ctx*slots) * per * kvBytesPerElem(in.CacheK) / 2 * mult)
+		if mult > 1 {
+			loopKVBytes = kvBytes - int64(float64(kvBytes)/mult)
+		}
 		note = "rough estimate (architecture metadata incomplete)"
-		return kvBytes, 0, note
+		return kvBytes, loopKVBytes, 0, 0, note
 	}
 
 	allocLayers := layers
 	if in.SharedKVLayers > 0 && int(in.SharedKVLayers) < layers {
 		allocLayers = layers - int(in.SharedKVLayers)
+	}
+
+	loopCount := int(in.LoopCount)
+	coreStart := int(in.LoopStart)
+	coreEnd := int(in.LoopEnd)
+	if loopCount > 1 {
+		if coreEnd <= 0 || coreEnd > allocLayers {
+			coreEnd = allocLayers
+		}
+		if coreStart < 0 || coreStart >= coreEnd {
+			coreStart = 0
+		}
 	}
 
 	bytesK := kvBytesPerElem(in.CacheK)
@@ -338,7 +374,9 @@ func estimateKVCache(in EstimateInput, ctx, slots int, valueDim uint32) (kvBytes
 	hasInterval := in.FullAttentionInterval > 1
 
 	var total float64
+	var loopExtra float64
 	kvLayers := 0
+	effectiveSlots := 0
 	for i := 0; i < allocLayers; i++ {
 		// Hybrid linear-attn / SSM layers: only every Nth layer holds dense KV.
 		if hasInterval && !hasPattern {
@@ -378,11 +416,23 @@ func estimateKVCache(in EstimateInput, ctx, slots int, valueDim uint32) (kvBytes
 			}
 		}
 
+		passes := 1
+		if loopCount > 1 && i >= coreStart && i < coreEnd {
+			passes = loopCount
+		}
+
 		perToken := float64(heads) * (float64(kDim)*bytesK + float64(vDim)*bytesV)
-		total += perToken * float64(tokens) * float64(slots)
+		layerBytes := perToken * float64(tokens) * float64(slots)
+		total += layerBytes * float64(passes)
+		if passes > 1 {
+			loopExtra += layerBytes * float64(passes-1)
+		}
 		kvLayers++
+		effectiveSlots += passes
 	}
 	kvBytes = int64(total)
+	loopKVBytes = int64(loopExtra)
+	effKVLayers = uint32(effectiveSlots)
 
 	// Fixed-size recurrent / SSM state for layers without dense KV.
 	if hasInterval && !hasPattern && in.SSMStateSize > 0 {
@@ -403,6 +453,9 @@ func estimateKVCache(in EstimateInput, ctx, slots int, valueDim uint32) (kvBytes
 	}
 
 	switch {
+	case loopCount > 1 && loopKVBytes > 0:
+		note = fmt.Sprintf("looped %d× core (L%d–L%d): weights stay %d layers, KV allocates %d effective layers",
+			loopCount, coreStart, coreEnd-1, layers, effectiveSlots)
 	case hasPattern:
 		note = "sliding-window layers capped at window size"
 	case hasInterval:
@@ -410,5 +463,5 @@ func estimateKVCache(in EstimateInput, ctx, slots int, valueDim uint32) (kvBytes
 	case in.SharedKVLayers > 0:
 		note = "shared KV layers excluded from cache"
 	}
-	return kvBytes, recurrentBytes, note
+	return kvBytes, loopKVBytes, recurrentBytes, effKVLayers, note
 }
