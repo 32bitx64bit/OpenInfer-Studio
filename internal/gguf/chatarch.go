@@ -24,6 +24,7 @@ func IsMuseGlimmerChat(arch string) bool {
 // NeedsJinja is true when llama-server must run --jinja for correct stop
 // tokens and reasoning_content. Muse Glimmer requires it even without an
 // mmproj (text-only OID quants land in a new folder and lose the projector).
+// Looped architectures (inkling2_loop, ouro) also rely on Jinja chat templates.
 func NeedsJinja(arch string, multimodal bool) bool {
-	return multimodal || IsMuseGlimmerChat(arch)
+	return multimodal || IsMuseGlimmerChat(arch) || IsLoopedArch(arch)
 }

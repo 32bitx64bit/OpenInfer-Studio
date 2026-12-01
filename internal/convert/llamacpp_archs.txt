@@ -144,3 +144,5 @@ mellum
 nanbeige
 qwen3tts
 pockettts
+inkling2_loop
+ouro

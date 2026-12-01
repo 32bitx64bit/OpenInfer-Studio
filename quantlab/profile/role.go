@@ -161,6 +161,37 @@ func isBlockAttnOrFFN(name string) bool {
 		hasToken(stem, "down_proj")
 }
 
+func isLoopRecurrentGate(name, stem string) bool {
+	n := strings.ToLower(name)
+	return strings.Contains(n, "loop_gate") || strings.Contains(n, "loop.gate") ||
+		strings.Contains(n, "sconv") || strings.Contains(n, "loop_norm") ||
+		strings.Contains(stem, "early_exit")
+}
+
+// LoopCoreFactor returns a recursive-error protection multiplier for tensors
+// inside a looped transformer core [coreStart, coreEnd). Because each looped
+// core layer executes loopCount times sequentially per token, quantization
+// error compounds across passes; weighting by a soft sub-linear factor keeps
+// core weights higher fidelity than single-pass bulk FFN layers.
+func LoopCoreFactor(name string, coreStart, coreEnd, loopCount int) float64 {
+	if loopCount <= 1 || coreEnd <= coreStart {
+		return 1.0
+	}
+	if isLoopRecurrentGate(name, localStem(name)) {
+		return 1.45
+	}
+	d := layerIndex(name)
+	if d < coreStart || d >= coreEnd {
+		return 1.0
+	}
+	// Soft sub-linear boost: 2x -> 1.15, 3x -> 1.25, 4x -> 1.35 (capped at 1.5).
+	boost := 1.0 + 0.1*float64(loopCount-1) + 0.05
+	if boost > 1.5 {
+		boost = 1.5
+	}
+	return boost
+}
+
 // roleBase is an architecture-agnostic sensitivity multiplier from GGUF
 // convert name classes (embed / attn / ffn / MoE). It never encodes a
 // model family. Named keepers (embed, attn_v, attn_out) outrank dull FFN
@@ -174,6 +205,8 @@ func roleBase(name string) float64 {
 	switch {
 	case isEmbedding(name), isOutputHead(name, stem):
 		return 1.5
+	case isLoopRecurrentGate(name, stem):
+		return 1.45
 	case isAttnV(stem), isAttnOut(stem):
 		return 1.35
 	case isFFNDown(stem):

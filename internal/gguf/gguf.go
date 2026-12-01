@@ -70,6 +70,7 @@ type Metadata struct {
 	EmbeddingLengthOut    uint32         `json:"embedding_length_out,omitempty"`
 	IsDiffusion           bool           `json:"is_diffusion"`            // block-diffusion LM (not autoregressive)
 	CanvasLength          uint32         `json:"canvas_length,omitempty"` // diffusion canvas size (tokens)
+	Loop                  *LoopInfo      `json:"loop,omitempty"`          // looped / recurrent-depth layer metadata
 	Raw                   map[string]any `json:"-"`                       // full kv for future use, not serialized to UI
 }
 
@@ -539,6 +540,9 @@ func (md *Metadata) extract() {
 
 	// Speculative draft / MTP detection (path filled in by callers that have one).
 	md.ApplySpeculativeFlags("")
+
+	// Looped / recurrent-depth transformer detection (inkling2_loop, ouro, …).
+	md.Loop = DetectLoop(md.Architecture, md.BlockCount, md.Raw)
 }
 
 // rawBoolTrue reports whether key exists in raw and is a true boolean (or a
