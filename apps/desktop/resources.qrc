@@ -8,6 +8,12 @@
         <file>qml/js/graphModel.js</file>
         <file>qml/services/Api.qml</file>
         <file>qml/services/Events.qml</file>
+        <file>qml/services/StudioStore.qml</file>
+        <file>qml/components/AppIcon.qml</file>
+        <file>qml/components/SliderSpin.qml</file>
+        <file>qml/components/SegmentedControl.qml</file>
+        <file>qml/components/FilterChip.qml</file>
+        <file>qml/components/LoopStackView.qml</file>
         <file>qml/components/NavButton.qml</file>
         <file>qml/components/AppButton.qml</file>
         <file>qml/components/AppCheckBox.qml</file>
@@ -67,5 +73,16 @@
         <file>qml/pages/LogsPage.qml</file>
         <file>qml/pages/InstanceDetailPage.qml</file>
         <file>qml/pages/SettingsPage.qml</file>
+        <file>qml/overlays/CommandPalette.qml</file>
+        <file>qml/overlays/ActiveInstancesPopover.qml</file>
+        <file>qml/overlays/ActivityDrawer.qml</file>
+        <file>qml/overlays/InstanceConsoleDrawer.qml</file>
+        <file>qml/overlays/LoadDiffusionPanel.qml</file>
+        <file>qml/overlays/LoadStudioDrawer.qml</file>
+        <file>qml/overlays/SettingsDrawer.qml</file>
+        <file>qml/workspaces/ChatWorkspace.qml</file>
+        <file>qml/workspaces/ModelsWorkspace.qml</file>
+        <file>qml/workspaces/QuantLabWorkspace.qml</file>
+        <file>qml/workspaces/OpsWorkspace.qml</file>
     </qresource>
 </RCC>

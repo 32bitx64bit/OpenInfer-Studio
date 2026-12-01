@@ -3,23 +3,63 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "services"
 import "components"
+import "workspaces"
+import "overlays"
 import "pages"
 import "dialogs"
 import "."
 
+// OpenInfer Studio 2.0 — Thin declarative shell.
+//   - Persistent 48px Top Utility Bar (Breadcrumb · Ctrl+K Search · Instances · Activity · Settings)
+//   - Slim 62px 5-Workspace Vector Icon Rail (Chat · Models · Studio · Quant · Ops)
+//   - Centralized StudioStore (single reactive state hub — no per-page fetch storms)
+//   - Persistent 30px Bottom Hardware & Runtime Status Strip
 ApplicationWindow {
     id: window
     title: "OpenInfer Studio"
-    width: 1280
-    height: 800
-    minimumWidth: 900
-    minimumHeight: 600
+    width: 1360
+    height: 840
+    minimumWidth: 940
+    minimumHeight: 560
     visible: true
     color: AppTheme.bg
 
+    property string currentWorkspace: "chat" // chat | models | studio | quantlab | ops
+
+    readonly property var workspaceTitles: ({
+        "chat":     "Chat",
+        "models":   "Models · Library & Hugging Face Hub",
+        "studio":   "Image Studio · Node Graph",
+        "quantlab": "QuantLab · OpenInfer Dynamic & Convert",
+        "ops":      "Serve & Ops · API, Runtimes & Logs"
+    })
+
+    function goTo(ws, subtab) {
+        currentWorkspace = ws
+        if (ws === "models" && subtab && modelsWs) {
+            modelsWs.mode = subtab
+            if (subtab === "hub" && modelsWs.hubResults.length === 0) modelsWs.searchHub()
+        }
+        if (ws === "ops" && subtab && opsWs) {
+            opsWs.currentTab = subtab
+            if (subtab === "api") opsWs.reloadAPI()
+        }
+        if (ws === "studio" && studioWs) {
+            if (typeof studioWs.loadLibrary === "function") studioWs.loadLibrary()
+            if (typeof studioWs.loadWorkflows === "function") studioWs.loadWorkflows()
+        }
+        if (ws === "quantlab" && quantWs && quantWs.reload)
+            quantWs.reload()
+    }
+
+    function toast(text, kind) {
+        toastModel.append({ "text": String(text || ""), "kind": kind || "info" })
+        toastTimer.restart()
+    }
+
     Component.onCompleted: {
         AppTheme.applyPalette(window)
-        window.reloadAll()
+        store.reloadAll()
     }
     Connections {
         target: AppTheme
@@ -27,536 +67,581 @@ ApplicationWindow {
         function onDarkChanged() { AppTheme.applyPalette(window) }
     }
 
+    // ---- Global Keyboard Shortcuts ----
+    Shortcut { sequence: "Ctrl+K"; onActivated: commandPalette.openPalette() }
+    Shortcut { sequence: "Ctrl+1"; onActivated: window.goTo("chat", "") }
+    Shortcut { sequence: "Ctrl+2"; onActivated: window.goTo("models", "") }
+    Shortcut { sequence: "Ctrl+3"; onActivated: window.goTo("studio", "") }
+    Shortcut { sequence: "Ctrl+4"; onActivated: window.goTo("quantlab", "") }
+    Shortcut { sequence: "Ctrl+5"; onActivated: window.goTo("ops", "") }
+    Shortcut { sequence: "Ctrl+Shift+A"; onActivated: activityDrawer.open() }
+    Shortcut { sequence: "Ctrl+Shift+M"; onActivated: instancesPopover.open() }
+    Shortcut { sequence: "Ctrl+,"; onActivated: settingsDrawer.open() }
+
+    // ---- Core Services & Centralized Reactive Store ----
     Api { id: api }
-    Events {
-        id: events
-        onReconnected: window.reloadAll()
-        onEventReceived: function(name, payload) {
-            switch (name) {
-            case "instance.state_changed":
-            case "instance.updated":
-                window.refreshInstances()
-                break
-            case "download.state_changed":
-                window.refreshActivityBadge()
-                if (payload.state === "complete")
-                    window.toast((payload.label || "Download") + " is ready in your library", "success")
-                break
-            case "download.progress":
-                // DownloadsPage handles live progress; badge only needs state changes.
-                break
-            case "quant.state_changed":
-                if (payload.state === "complete")
-                    window.toast((payload.ftype ? payload.ftype : "Quantized model") + " is ready in your library", "success")
-                else if (payload.state === "failed")
-                    window.toast("Quantization failed" + (payload.error ? ": " + payload.error : ""), "error")
-                break
-            case "runtime.installed":
-                window.toast("Runtime installed: " + (payload.id || ""), "success")
-                break
-            case "media.server_state":
-            case "media.server_starting":
-            case "media.server_ready":
-            case "media.server_error":
-            case "media.server_stopped":
-                window.refreshMediaServers()
-                break
-            case "library.scanned":
-                break
-            case "log.entry":
-                break
-            }
-        }
-    }
-
-    property var instances: []
-    // stable-diffusion.cpp (image/video) servers — kept separate from
-    // window.instances (llama-server) so the chat model picker and other
-    // instances consumers are unaffected; the active-models indicator
-    // combines both.
-    property var mediaServers: []
-    property var hardware: null
-    property var recommendation: null
-    property int downloadCount: 0
-    property bool experimentalAudioModels: false
-    property bool onboardingCompleted: true
-    property bool onboardingPrompted: false
-    property string currentRoute: "chat"
-    property string previousRoute: "library"
-    readonly property bool compactNav: window.width < 1060
-
-    function routeIndex(route) {
-        var routes = ["chat", "models", "library", "media", "developer", "runtimes", "quantize",
-                      "downloads", "logs", "settings", "model-detail"]
-        return routes.indexOf(route)
-    }
-    function goTo(route) {
-        if (route === "model-detail") previousRoute = currentRoute
-        if (route !== "model-detail" && currentRoute === "model-detail")
-            previousRoute = route
-        currentRoute = route
-    }
-    function goBack() {
-        goTo(previousRoute || "library")
-    }
-
-    function refreshSettings() {
-        api.get("/api/v1/settings", function(st, data) {
-            if (st !== 200 || !data) return
-            window.experimentalAudioModels = (data["experimental.audio_models"] || "0") === "1"
-            window.onboardingCompleted = (data["onboarding.completed"] || "0") === "1"
-            window.maybeOpenOnboarding()
-        })
-    }
-    function maybeOpenOnboarding() {
-        if (window.onboardingCompleted || window.onboardingPrompted)
-            return
-        // Wait for hardware recommendation when possible so step 2 can pick a backend.
-        if (window.hardware === null && window.recommendation === null)
-            return
-        window.onboardingPrompted = true
-        // Existing installs: skip the wizard silently once they already have
-        // a runtime. Only prompt true first-run empties.
-        api.get("/api/v1/runtimes", function(rst, rdata) {
-            var runtimes = (rst === 200 && rdata) ? (rdata.runtimes || []) : []
-            if (runtimes.length > 0) {
-                api.put("/api/v1/settings/onboarding.completed", { "value": "1" }, function() {})
-                window.onboardingCompleted = true
-                return
-            }
-            onboardingDialog.openWizard()
-        })
-    }
-    function refreshInstances() {
-        api.get("/api/v1/instances", function(st, data) {
-            if (st === 200 && data) window.instances = data.instances || []
-        })
-        window.refreshMediaServers()
-    }
-    function refreshMediaServers() {
-        // Tolerate 404 / not-yet-implemented backend: fall back to empty
-        // rather than erroring the active-models indicator.
-        api.get("/api/v1/media/servers", function(st, data) {
-            window.mediaServers = (st === 200 && data) ? (data.servers || []) : []
-        })
-    }
-    function refreshActivityBadge() {
-        api.get("/api/v1/downloads", function(st, data) {
-            if (st === 200 && data)
-                window.downloadCount = (data.downloads || []).filter(
-                    function(d) { return d.state === "active" || d.state === "queued" }).length
-        })
-    }
-    function reloadAll() {
-        refreshInstances()
-        refreshActivityBadge()
-        refreshSettings()
-        api.get("/api/v1/hardware", function(st, data) {
-            if (st === 200 && data) {
-                window.hardware = data.hardware
-                window.recommendation = data.recommendation
-            } else {
-                window.hardware = window.hardware || ({})
-            }
-            window.maybeOpenOnboarding()
-        })
-        for (var i = 0; i < stack.count; i++) {
-            var p = stack.itemAt(i)
-            if (p && p.reload) p.reload()
-        }
+    Events { id: events }
+    StudioStore {
+        id: store
+        api: api
+        events: events
+        onToastRequested: function(text, kind) { window.toast(text, kind) }
+        onOnboardingRequested: onboardingDialog.openWizard()
+        onOpenLoadStudioRequested: function(modelId) { loadStudioDrawer.openFor(modelId) }
+        onOpenConsoleRequested: function(modelId) { consoleDrawer.openFor(modelId) }
+        onOpenFailureRequested: function(modelId) { failureDialog.openFor(modelId) }
     }
 
     ListModel { id: toastModel }
-    function toast(text, kind) {
-        toastModel.append({ "text": text, "kind": kind || "info" })
-        toastTimer.restart()
-    }
     Timer {
         id: toastTimer
-        interval: 5000
+        interval: 4500
         onTriggered: if (toastModel.count > 0) toastModel.remove(0)
     }
 
-    ColumnLayout {
+    // ==================== MAIN WINDOW CHROME ====================
+    // Explicit top / bottom / body anchors guarantee that no workspace can
+    // ever clip, squish, or push the top utility bar, icon rail, or status bar.
+    Item {
         anchors.fill: parent
-        spacing: 0
 
-        // Calm global bar: identity left, chat model centered, actions right.
+        // -------- 1. PERSISTENT TOP UTILITY BAR (48px) --------
         Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 56
-            color: AppTheme.bgAlt
-            border.color: AppTheme.border
+            id: topBar
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 48
+            clip: true
+            color: AppTheme.sidebar
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: AppTheme.border }
 
-            Item {
+            RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: AppTheme.pad
-                anchors.rightMargin: AppTheme.pad
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 10
 
-                Column {
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 1
-                    Text {
+                // Brand + Breadcrumb
+                RowLayout {
+                    spacing: 8
+                    Layout.alignment: Qt.AlignVCenter
+                    Rectangle {
+                        Layout.preferredWidth: 28; Layout.preferredHeight: 28; radius: 7
+                        color: AppTheme.accent
+                        Text {
+                            anchors.centerIn: parent
+                            text: "OI"
+                            color: AppTheme.onAccent
+                            font.pixelSize: AppTheme.fontSmall
+                            font.weight: Font.Bold
+                        }
+                    }
+                    Label {
                         text: "OpenInfer Studio"
                         color: AppTheme.text
                         font.pixelSize: AppTheme.fontTitle
                         font.weight: Font.DemiBold
                     }
-                    Text {
-                        visible: window.currentRoute !== "chat"
-                        text: "Local inference, made practical"
-                        color: AppTheme.textFaint
-                        font.pixelSize: AppTheme.fontSmall
-                    }
-                }
-
-                Row {
-                    visible: window.currentRoute === "chat"
-                    anchors.centerIn: parent
-                    spacing: 8
-                    AppComboBox {
-                        id: headerModelSelector
-                        width: Math.min(320, Math.max(200, window.width * 0.28))
-                        model: chatPage.headerModels
-                        textRole: "alias"
-                        subtitleRole: "quantization"
-                        liveIds: chatPage.readyModelIds
-                        currentIndex: chatPage.selectedModelIndex
-                        property bool applyingIndex: false
-                        function applySelectedIndex() {
-                            applyingIndex = true
-                            var want = chatPage.selectedModelIndex
-                            if (want < 0) want = 0
-                            if (headerModelSelector.currentIndex !== want)
-                                headerModelSelector.currentIndex = want
-                            applyingIndex = false
-                        }
-                        // Replacing a JS-array model resets ComboBox to 0 and
-                        // drops the currentIndex binding. Put the real selection back.
-                        onModelChanged: Qt.callLater(applySelectedIndex)
-                        onCountChanged: Qt.callLater(applySelectedIndex)
-                        onActivated: function(i) {
-                            if (applyingIndex) return
-                            chatPage.setConversationModel(i)
-                        }
-                    }
-                    Connections {
-                        target: chatPage
-                        function onSelectedModelIndexChanged() {
-                            headerModelSelector.applySelectedIndex()
-                        }
-                    }
-                    Tag {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: chatPage.loadingModel ? "Loading…" : chatPage.modelState()
-                        tone: chatPage.loadingModel ? AppTheme.info
-                            : chatPage.modelState() === "Ready" ? AppTheme.success : AppTheme.warning
-                    }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
-
-                    Row {
-                        visible: window.currentRoute !== "chat"
-                            && (window.instances.length > 0 || window.mediaServers.length > 0)
-                        spacing: 6
-                        Text {
-                            text: {
-                                var n = window.instances.filter(function(i) {
-                                    return ["ready", "busy", "loading", "starting"].indexOf(i.state) >= 0
-                                }).length
-                                n += window.mediaServers.filter(function(s) {
-                                    return ["ready", "starting"].indexOf(s.state) >= 0
-                                }).length
-                                return n + " active model" + (n === 1 ? "" : "s")
-                            }
-                            color: AppTheme.textDim
-                            font.pixelSize: AppTheme.fontSmall
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Rectangle {
-                            width: 7; height: 7; radius: 4
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: window.instances.some(function(i) { return i.state === "busy" })
-                                ? AppTheme.success : AppTheme.info
-                            Behavior on color { ColorAnimation { duration: AppTheme.motion } }
-                        }
+                    Label {
+                        visible: window.width >= 1060
+                        text: "/"
+                        color: AppTheme.border
                     }
                     Label {
-                        visible: window.currentRoute === "chat" && chatPage.lastStats !== null
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: chatPage.lastStats
-                            ? ((chatPage.lastStats.tokens_per_second || 0).toFixed(1) + " tok/s"
-                               + (chatPage.lastStats.finish_reason === "length" ? " · truncated" : ""))
-                            : ""
+                        visible: window.width >= 1060
+                        text: window.workspaceTitles[window.currentWorkspace] || window.currentWorkspace
                         color: AppTheme.textDim
                         font.pixelSize: AppTheme.fontSmall
+                        elide: Text.ElideRight
+                        Layout.maximumWidth: Math.min(260, Math.max(90, window.width - 840))
                     }
-                    AppButton {
-                        visible: window.currentRoute === "chat"
-                        text: "Chat settings"
-                        onClicked: chatPage.openChatSettings()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                // Center: Command Palette trigger button
+                Rectangle {
+                    Layout.preferredWidth: Math.min(340, Math.max(170, Math.round(window.width * 0.23)))
+                    Layout.minimumWidth: 160
+                    Layout.preferredHeight: 32
+                    Layout.alignment: Qt.AlignVCenter
+                    radius: AppTheme.radiusSmall + 2
+                    color: cmdHover.hovered ? AppTheme.surfaceHover : AppTheme.surface
+                    border.color: AppTheme.border
+                    HoverHandler { id: cmdHover }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: commandPalette.openPalette() }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10; anchors.rightMargin: 8
+                        spacing: 8
+                        AppIcon { name: "search"; size: 14; color: AppTheme.textFaint }
+                        Label {
+                            text: "Search models, commands…"
+                            color: AppTheme.textFaint
+                            font.pixelSize: AppTheme.fontSmall
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        Rectangle {
+                            implicitWidth: kbdTxt.implicitWidth + 10
+                            implicitHeight: 20
+                            radius: 4
+                            color: AppTheme.bg
+                            border.color: AppTheme.borderSubtle
+                            Text {
+                                id: kbdTxt
+                                anchors.centerIn: parent
+                                text: "Ctrl+K"
+                                color: AppTheme.textFaint
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                            }
+                        }
                     }
-                    AppButton {
-                        text: window.downloadCount > 0
-                              ? "Activity · " + window.downloadCount : "Activity"
-                        primary: window.downloadCount > 0
-                        onClicked: window.goTo("downloads")
+                }
+
+                Item { Layout.fillWidth: true }
+
+                // Right: Persistent Instances Popover + Activity Queue + Settings
+                RowLayout {
+                    spacing: 8
+                    Layout.alignment: Qt.AlignVCenter
+
+                    // Active Instances Popover trigger
+                    Rectangle {
+                        id: instTrigger
+                        implicitWidth: instTrigRow.implicitWidth + 18
+                        implicitHeight: 32
+                        radius: AppTheme.radiusSmall + 2
+                        color: instHover.hovered ? AppTheme.surfaceHover : AppTheme.surface
+                        border.color: store.activeInstanceCount > 0 ? Qt.alpha(AppTheme.success, 0.5) : AppTheme.border
+                        HoverHandler { id: instHover }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (instancesPopover.visible) instancesPopover.close()
+                                else {
+                                    instancesPopover.x = Math.max(12, window.width - instancesPopover.width - 14)
+                                    instancesPopover.y = 54
+                                    instancesPopover.open()
+                                }
+                            }
+                        }
+                        RowLayout {
+                            id: instTrigRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Rectangle {
+                                Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4
+                                color: store.anyInstanceBusy ? AppTheme.success
+                                     : store.activeInstanceCount > 0 ? AppTheme.accent : AppTheme.textFaint
+                            }
+                            Label {
+                                text: store.activeInstanceCount + " Running"
+                                color: AppTheme.text
+                                font.pixelSize: AppTheme.fontSmall
+                                font.weight: Font.Medium
+                            }
+                            AppIcon { name: "chevron-down"; size: 12; color: AppTheme.textFaint }
+                        }
                     }
-                    Row {
-                        visible: api.lastError !== "" && !events.connected
-                        spacing: 6
-                        Rectangle { width: 8; height: 8; radius: 4; color: AppTheme.danger; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: "Backend offline"; color: AppTheme.danger; font.pixelSize: AppTheme.fontSmall; anchors.verticalCenter: parent.verticalCenter }
+
+                    // Unified Activity Queue trigger
+                    Rectangle {
+                        implicitWidth: actTrigRow.implicitWidth + 18
+                        implicitHeight: 32
+                        radius: AppTheme.radiusSmall + 2
+                        color: actHover.hovered ? AppTheme.surfaceHover : AppTheme.surface
+                        border.color: store.activeActivityCount > 0 ? Qt.alpha(AppTheme.accent, 0.55) : AppTheme.border
+                        HoverHandler { id: actHover }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: activityDrawer.open() }
+                        RowLayout {
+                            id: actTrigRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            AppIcon { name: "activity"; size: 14; color: store.activeActivityCount > 0 ? AppTheme.accent : AppTheme.textDim }
+                            Label { text: "Activity"; color: AppTheme.text; font.pixelSize: AppTheme.fontSmall; font.weight: Font.Medium }
+                            Tag {
+                                visible: store.activeActivityCount > 0
+                                text: String(store.activeActivityCount)
+                                tone: AppTheme.accent
+                            }
+                        }
+                    }
+
+                    // Settings icon button
+                    Rectangle {
+                        Layout.preferredWidth: 32; Layout.preferredHeight: 32
+                        radius: AppTheme.radiusSmall + 2
+                        color: setHover.hovered ? AppTheme.surfaceHover : AppTheme.surface
+                        border.color: AppTheme.border
+                        HoverHandler { id: setHover }
+                        ToolTip.visible: setHover.hovered
+                        ToolTip.delay: 400
+                        ToolTip.text: "Settings (Ctrl+,)"
+                        AppIcon { anchors.centerIn: parent; name: "settings"; size: 15; color: AppTheme.textDim }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: settingsDrawer.open() }
                     }
                 }
             }
         }
 
-        RowLayout {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: 0
+        // -------- 3. PERSISTENT BOTTOM HARDWARE & RUNTIME STATUS STRIP (32px) --------
+        Rectangle {
+            id: statusBar
+            anchors.bottom: parent.bottom
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 32
+            clip: true
+            color: AppTheme.sidebar
+            Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: AppTheme.border }
 
-            // Navigation is task-oriented. Operational pages stay available in
-            // the secondary group without competing with the everyday flow.
-            Rectangle {
-                Layout.fillHeight: true
-                Layout.preferredWidth: window.compactNav ? 64 : 196
-                color: AppTheme.bgAlt
-                border.color: AppTheme.border
-                Behavior on Layout.preferredWidth {
-                    NumberAnimation { duration: AppTheme.motionSlow; easing.type: Easing.OutCubic }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 14
+
+                // Hardware summary
+                Label {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.maximumWidth: Math.max(180, Math.round(window.width * 0.42))
+                    elide: Text.ElideRight
+                    text: store.totalVramBytes > 0
+                        ? ("VRAM " + AppTheme.bytes(store.totalVramBytes) + " · RAM " + AppTheme.bytes(store.usedRamBytes) + " / " + AppTheme.bytes(store.totalRamBytes))
+                        : ("RAM " + AppTheme.bytes(store.usedRamBytes) + " / " + AppTheme.bytes(store.totalRamBytes))
+                    color: AppTheme.textDim
+                    font.family: "monospace"
+                    font.pixelSize: AppTheme.fontSmall
                 }
+
+                // Active preferred runtime pill (with Looped status!)
+                Item {
+                    visible: store.preferredRuntime !== null
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: Math.min(rtPillRow.implicitWidth, Math.max(120, Math.round(window.width * 0.32)))
+                    Layout.preferredHeight: 24
+                    RowLayout {
+                        id: rtPillRow
+                        anchors.fill: parent
+                        spacing: 6
+                        Rectangle {
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: 7; Layout.preferredHeight: 7; radius: 4
+                            color: store.preferredRuntime && store.preferredRuntime.supports_looped ? AppTheme.loop : AppTheme.accent
+                        }
+                        Label {
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: store.preferredRuntime
+                                ? ("llama.cpp " + (store.preferredRuntime.build || store.preferredRuntime.id)
+                                   + " · " + String(store.preferredRuntime.backend || "cpu").toUpperCase()
+                                   + (store.preferredRuntime.supports_looped ? " · Looped OK" : ""))
+                                : ""
+                            color: AppTheme.textDim
+                            font.family: "monospace"
+                            font.pixelSize: AppTheme.fontSmall
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: window.goTo("ops", "runtimes")
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                // Public API status
+                Item {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: apiPillRow.implicitWidth
+                    Layout.preferredHeight: 24
+                    RowLayout {
+                        id: apiPillRow
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6
+                        Rectangle {
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: 7; Layout.preferredHeight: 7; radius: 4
+                            color: (store.serverStatus && store.serverStatus.running) ? AppTheme.success : AppTheme.textFaint
+                        }
+                        Label {
+                            Layout.alignment: Qt.AlignVCenter
+                            text: (store.serverStatus && store.serverStatus.running && store.serverStatus.config)
+                                ? ("API :" + store.serverStatus.config.port) : "API Off"
+                            color: AppTheme.textDim
+                            font.family: "monospace"
+                            font.pixelSize: AppTheme.fontSmall
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: window.goTo("ops", "api")
+                    }
+                }
+
+                Label {
+                    Layout.alignment: Qt.AlignVCenter
+                    text: "|"
+                    color: AppTheme.border
+                }
+
+                // Core WebSocket status
+                RowLayout {
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 6
+                    Rectangle {
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.preferredWidth: 7; Layout.preferredHeight: 7; radius: 4
+                        color: events.connected ? AppTheme.success : AppTheme.danger
+                    }
+                    Label {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: events.connected ? "Core WS" : "Offline"
+                        color: events.connected ? AppTheme.textDim : AppTheme.danger
+                        font.pixelSize: AppTheme.fontSmall
+                    }
+                }
+            }
+        }
+
+        // -------- 2. BODY: SLIM 5-WORKSPACE ICON RAIL + WORKSPACE HOST --------
+        Item {
+            id: bodyContainer
+            anchors.top: topBar.bottom
+            anchors.bottom: statusBar.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            clip: true
+
+            // Slim 64px Icon Rail
+            Rectangle {
+                id: iconRail
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: parent.left
+                width: 64
+                clip: true
+                color: AppTheme.sidebar
+                Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: AppTheme.border }
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 8
-                    spacing: 4
+                    anchors.topMargin: 10
+                    anchors.bottomMargin: 10
+                    anchors.leftMargin: 6
+                    anchors.rightMargin: 7
+                    spacing: 6
+
                     Repeater {
                         model: [
-                            { "label": "Chat", "route": "chat", "glyph": "◌" },
-                            { "label": "Browse models", "route": "models", "glyph": "⌕" },
-                            { "label": "My library", "route": "library", "glyph": "▦" },
-                            { "label": "Image Studio", "route": "media", "glyph": "◍" }
+                            { "id": "chat",     "label": "Chat",   "icon": "chat",   "tip": "Chat (Ctrl+1)" },
+                            { "id": "models",   "label": "Models", "icon": "models", "tip": "Models & HF Hub (Ctrl+2)" },
+                            { "id": "studio",   "label": "Studio", "icon": "studio", "tip": "Image Studio Graph (Ctrl+3)" },
+                            { "id": "quantlab", "label": "Quant",  "icon": "quant",  "tip": "QuantLab & OID (Ctrl+4)" },
+                            { "id": "ops",      "label": "Ops",    "icon": "ops",    "tip": "Serve, Runtimes & Logs (Ctrl+5)" }
                         ]
-                        delegate: NavButton {
-                            text: modelData.label
-                            glyph: modelData.glyph
-                            compact: window.compactNav
-                            current: window.currentRoute === modelData.route
-                                || (window.currentRoute === "model-detail" && modelData.route === "library")
-                            onClicked: window.goTo(modelData.route)
+                        delegate: Rectangle {
+                            required property var modelData
+                            readonly property bool active: window.currentWorkspace === modelData.id
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 50
+                            radius: AppTheme.radius
+                            color: active ? AppTheme.surfaceSelected
+                                 : railHover.hovered ? AppTheme.surfaceHover : "transparent"
+                            border.color: active ? Qt.alpha(AppTheme.accent, 0.35) : "transparent"
+                            Behavior on color { ColorAnimation { duration: AppTheme.motionFast } }
+
+                            HoverHandler { id: railHover }
+                            ToolTip.visible: railHover.hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: modelData.tip
+
+                            // Active indicator bar
+                            Rectangle {
+                                visible: active
+                                width: 3; height: 22; radius: 2
+                                anchors.left: parent.left
+                                anchors.leftMargin: 2
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: AppTheme.accent
+                            }
+
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: 3
+                                AppIcon {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    name: modelData.icon
+                                    size: 16
+                                    color: active ? AppTheme.accent : AppTheme.textDim
+                                }
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: modelData.label
+                                    color: active ? AppTheme.accent : AppTheme.textDim
+                                    font.pixelSize: 11
+                                    font.weight: active ? Font.DemiBold : Font.Normal
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: window.goTo(modelData.id, "")
+                            }
                         }
                     }
-                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.border; Layout.topMargin: 8 }
-                    Label {
-                        visible: !window.compactNav
-                        text: "TOOLS"
-                        color: AppTheme.textFaint
-                        font.pixelSize: AppTheme.fontSmall
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 1
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        Layout.topMargin: 6
-                    }
-                    Repeater {
-                        model: [
-                            { "label": "Downloads", "route": "downloads", "glyph": "↓" },
-                            { "label": "Runtimes", "route": "runtimes", "glyph": "⚙" },
-                            { "label": "Quantization", "route": "quantize", "glyph": "▣" },
-                            { "label": "Developer API", "route": "developer", "glyph": "⌘" },
-                            { "label": "Logs", "route": "logs", "glyph": "≡" }
-                        ]
-                        delegate: NavButton {
-                            text: modelData.label
-                            glyph: modelData.glyph
-                            compact: window.compactNav
-                            current: window.currentRoute === modelData.route
-                            onClicked: window.goTo(modelData.route)
-                        }
-                    }
+
                     Item { Layout.fillHeight: true }
-                    NavButton {
-                        text: "Settings"
-                        glyph: "⚙"
-                        compact: window.compactNav
-                        current: window.currentRoute === "settings"
-                        onClicked: window.goTo("settings")
-                    }
                 }
             }
 
-            // Pages
-            StackLayout {
-                id: stack
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                currentIndex: window.routeIndex(window.currentRoute)
-                property bool ready: false
-                Component.onCompleted: ready = true
-                onCurrentIndexChanged: {
-                    if (!ready)
-                        return
-                    var item = itemAt(currentIndex)
-                    if (!item)
-                        return
-                    pageFade.stop()
-                    item.opacity = 0
-                    pageFade.target = item
-                    pageFade.start()
-                }
-
-                ChatPage {
-                    id: chatPage
-                    api: api
-                    events: events
-                    experimentalAudio: window.experimentalAudioModels
-                    onOpenLibrary: window.goTo("library")
-                    onConfigureModel: function(modelId) {
-                        libraryPage.openLoad(modelId)
-                    }
-                }
-                DiscoverPage {
-                    api: api
-                    events: events
-                    experimentalAudio: window.experimentalAudioModels
-                    onDownloadQueued: function(label) {
-                        window.refreshActivityBadge()
-                        window.toast(label + " added to downloads", "success")
-                    }
-                }
-                LibraryPage {
-                    id: libraryPage
-                    api: api
-                    events: events
-                    experimentalAudio: window.experimentalAudioModels
-                    onOpenDetail: function(modelId) { window.openInstanceDetail(modelId) }
-                    onBrowseModels: window.goTo("models")
-                    onQuantizeModel: function(modelId) {
-                        quantizePage.prefillModel(modelId)
-                        window.goTo("quantize")
-                    }
-                    onOpenImageStudio: function(modelId) {
-                        graphPage.preferredModelId = modelId
-                        window.goTo("media")
-                    }
-                }
-                GraphPage {
-                    id: graphPage
-                    api: api
-                    events: events
-                }
-                DeveloperPage { api: api; events: events }
-                RuntimesPage  { api: api; events: events; recommendation: window.recommendation }
-                QuantizationPage { id: quantizePage; api: api; events: events }
-                DownloadsPage { api: api; events: events }
-                LogsPage      { api: api; events: events }
-                SettingsPage  {
-                    api: api
-                    events: events
-                    onSettingChanged: function(key, value) {
-                        if (key === "experimental.audio_models")
-                            window.experimentalAudioModels = value === "1"
-                    }
-                    onReplayOnboarding: {
-                        window.onboardingCompleted = false
-                        window.onboardingPrompted = false
-                        onboardingDialog.openWizard()
-                    }
-                }
-                InstanceDetailPage {
-                    id: instanceDetailPage
-                    api: api
-                    events: events
-                    onBack: window.goBack()
-                    onQuantizeRequested: {
-                        quantizePage.prefillModel(instanceDetailPage.modelId)
-                        window.goTo("quantize")
-                    }
-                }
-            }
-        }
-    }
-
-    // Detail pages are routed by name and retain the originating page for Back.
-    function openInstanceDetail(modelId) {
-        instanceDetailPage.modelId = modelId
-        instanceDetailPage.enter()
-        goTo("model-detail")
-    }
-
-    NumberAnimation {
-        id: pageFade
-        property: "opacity"
-        to: 1
-        duration: AppTheme.motion
-        easing.type: Easing.OutCubic
-    }
-
-    // Toast overlay — fade/scale in at the bottom-right; fade out before removal.
-    ListView {
-        id: toastList
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 16
-        width: 480
-        height: contentHeight
-        spacing: 8
-        z: 100
-        interactive: false
-        clip: false
-        model: toastModel
-        delegate: Item {
-            width: toastList.width
-            height: 40
-            transformOrigin: Item.Center
-            Rectangle {
+            // Workspace Host (strictly bounded between iconRail and right edge)
+            Item {
+                id: workspaceHost
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: iconRail.right
                 anchors.right: parent.right
-                width: toastText.implicitWidth + 32
-                height: 40
-                radius: AppTheme.radius
-                color: model.kind === "success" ? AppTheme.success
-                     : model.kind === "error" ? AppTheme.danger : AppTheme.surfaceHi
-                border.color: AppTheme.border
-                Text {
-                    id: toastText
-                    anchors.centerIn: parent
-                    text: model.text
-                    color: model.kind === "info" ? AppTheme.text : "white"
-                    font.pixelSize: AppTheme.fontBody
+                clip: true
+
+                ChatWorkspace {
+                    id: chatWs
+                    anchors.fill: parent
+                    visible: window.currentWorkspace === "chat"
+                    store: store
+                    api: api
+                    events: events
+                    onOpenModels: window.goTo("models", "hub")
+                    onConfigureModel: function(mid) { loadStudioDrawer.openFor(mid) }
+                    onOpenConsole: function(mid) { consoleDrawer.openFor(mid) }
                 }
-                MouseArea { anchors.fill: parent; onClicked: toastModel.remove(index) }
-            }
-        }
-        add: Transition {
-            ParallelAnimation {
-                NumberAnimation { property: "opacity"; from: 0; to: 1; duration: AppTheme.motionSlow; easing.type: Easing.OutCubic }
-                NumberAnimation { property: "scale"; from: 0.96; to: 1; duration: AppTheme.motionSlow; easing.type: Easing.OutCubic }
-                NumberAnimation { property: "y"; duration: AppTheme.motionSlow; easing.type: Easing.OutCubic }
-            }
-        }
-        remove: Transition {
-            SequentialAnimation {
-                PropertyAction { property: "ListView.delayRemove"; value: true }
-                ParallelAnimation {
-                    NumberAnimation { property: "opacity"; to: 0; duration: AppTheme.motion; easing.type: Easing.OutCubic }
-                    NumberAnimation { property: "scale"; to: 0.96; duration: AppTheme.motion; easing.type: Easing.OutCubic }
+
+                ModelsWorkspace {
+                    id: modelsWs
+                    anchors.fill: parent
+                    visible: window.currentWorkspace === "models"
+                    store: store
+                    api: api
+                    events: events
+                    onConfigureModel: function(mid) { loadStudioDrawer.openFor(mid) }
+                    onOpenConsole: function(mid) { consoleDrawer.openFor(mid) }
+                    onOpenFailure: function(mid) { failureDialog.openFor(mid) }
+                    onQuantizeModel: function(mid) {
+                        quantWs.prefillModel(mid)
+                        window.goTo("quantlab", "")
+                    }
+                    onOpenImageStudio: function(mid) {
+                        studioWs.preferredModelId = mid
+                        window.goTo("studio", "")
+                    }
                 }
-                PropertyAction { property: "ListView.delayRemove"; value: false }
+
+                GraphPage {
+                    id: studioWs
+                    anchors.fill: parent
+                    visible: window.currentWorkspace === "studio"
+                    api: api
+                    events: events
+                }
+
+                QuantLabWorkspace {
+                    id: quantWs
+                    anchors.fill: parent
+                    visible: window.currentWorkspace === "quantlab"
+                    store: store
+                    api: api
+                    events: events
+                }
+
+                OpsWorkspace {
+                    id: opsWs
+                    anchors.fill: parent
+                    visible: window.currentWorkspace === "ops"
+                    store: store
+                    api: api
+                    events: events
+                }
             }
         }
-        displaced: Transition {
-            NumberAnimation { property: "y"; duration: AppTheme.motion; easing.type: Easing.OutCubic }
+    }
+
+    // ==================== GLOBAL OVERLAYS & DRAWERS ====================
+
+    CommandPalette {
+        id: commandPalette
+        parent: Overlay.overlay
+        store: store
+        onNavigate: function(ws, sub) { window.goTo(ws, sub) }
+        onOpenLoadStudio: function(mid) { loadStudioDrawer.openFor(mid) }
+        onOpenConsole: function(mid) { consoleDrawer.openFor(mid) }
+        onOpenQuantize: function(mid) { quantWs.prefillModel(mid); window.goTo("quantlab", "") }
+        onOpenActivity: activityDrawer.open()
+        onOpenSettings: settingsDrawer.open()
+    }
+
+    ActiveInstancesPopover {
+        id: instancesPopover
+        parent: Overlay.overlay
+        store: store
+        onOpenConsole: function(mid) { consoleDrawer.openFor(mid) }
+        onOpenLoadStudio: function(mid) { loadStudioDrawer.openFor(mid) }
+        onOpenModels: window.goTo("models", "library")
+    }
+
+    ActivityDrawer {
+        id: activityDrawer
+        parent: Overlay.overlay
+        store: store
+        api: api
+    }
+
+    InstanceConsoleDrawer {
+        id: consoleDrawer
+        parent: Overlay.overlay
+        store: store
+        api: api
+        events: events
+        onQuantizeRequested: function(mid) { quantWs.prefillModel(mid); window.goTo("quantlab", "") }
+    }
+
+    LoadStudioDrawer {
+        id: loadStudioDrawer
+        parent: Overlay.overlay
+        store: store
+        api: api
+        events: events
+        onOpenRuntimes: window.goTo("ops", "runtimes")
+    }
+
+    SettingsDrawer {
+        id: settingsDrawer
+        parent: Overlay.overlay
+        store: store
+        api: api
+        onReplayOnboarding: {
+            store.onboardingCompleted = false
+            store.onboardingPrompted = false
+            onboardingDialog.openWizard()
         }
-        removeDisplaced: Transition {
-            NumberAnimation { property: "y"; duration: AppTheme.motion; easing.type: Easing.OutCubic }
-        }
+    }
+
+    FailureDialog {
+        id: failureDialog
+        parent: Overlay.overlay
+        api: api
+        onRetry: if (modelId) store.quickLoadModel(modelId)
+        onRetrySafe: if (modelId) api.post("/api/v1/models/" + modelId + "/load", { "context_length": 4096, "flash_attention": "auto", "gpu_offload": "all" }, function() { store.refreshInstances() })
+        onRetryCpu: if (modelId) api.post("/api/v1/models/" + modelId + "/load", { "context_length": 4096, "gpu_offload": "none" }, function() { store.refreshInstances() })
+        onOpenRuntimes: window.goTo("ops", "runtimes")
     }
 
     OnboardingDialog {
@@ -564,11 +649,51 @@ ApplicationWindow {
         parent: Overlay.overlay
         api: api
         events: events
-        recommendation: window.recommendation
-        stack: stack
-        onFinished: window.onboardingCompleted = true
-        onGoChat: window.goTo("chat")
-        onGoRuntimes: window.goTo("runtimes")
-        onGoModels: window.goTo("models")
+        recommendation: store.recommendation
+        onFinished: store.onboardingCompleted = true
+        onGoChat: window.goTo("chat", "")
+        onGoRuntimes: window.goTo("ops", "runtimes")
+        onGoModels: window.goTo("models", "hub")
+    }
+
+    // ---- Toasts (bottom-right above status bar) ----
+    ListView {
+        id: toastList
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: 16
+        anchors.bottomMargin: 42
+        width: 440
+        height: contentHeight
+        spacing: 8
+        z: 200
+        interactive: false
+        model: toastModel
+        delegate: Item {
+            id: toastDelegate
+            required property string text
+            required property string kind
+            required property int index
+            width: toastList.width
+            height: 38
+            Rectangle {
+                anchors.right: parent.right
+                width: Math.min(toastList.width, toastLbl.implicitWidth + 28)
+                height: 38
+                radius: AppTheme.radiusSmall + 2
+                color: toastDelegate.kind === "success" ? AppTheme.success
+                     : toastDelegate.kind === "error" ? AppTheme.danger : AppTheme.surfaceHi
+                border.color: AppTheme.border
+                Text {
+                    id: toastLbl
+                    anchors.centerIn: parent
+                    text: toastDelegate.text
+                    color: toastDelegate.kind === "info" ? AppTheme.text : "white"
+                    font.pixelSize: AppTheme.fontSmall
+                    font.weight: Font.Medium
+                }
+                MouseArea { anchors.fill: parent; onClicked: toastModel.remove(toastDelegate.index) }
+            }
+        }
     }
 }
