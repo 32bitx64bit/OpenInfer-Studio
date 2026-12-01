@@ -316,12 +316,14 @@ Item {
         anchors.fill: parent
         spacing: AppTheme.gap
 
-        RowLayout {
+        Flow {
             Layout.fillWidth: true
             spacing: 6
             visible: root.comps().length > 0
             Label {
-                text: "Precision"
+                height: 32
+                verticalAlignment: Text.AlignVCenter
+                text: "Precision:"
                 color: AppTheme.textDim
                 font.pixelSize: AppTheme.fontSmall
             }
@@ -346,8 +348,8 @@ Item {
                 ToolTip.visible: hovered
                 ToolTip.text: "Highest quality that fits in 16 bits, for every component"
             }
-            Item { Layout.fillWidth: true }
             AppCheckBox {
+                height: 32
                 text: "Show file paths"
                 checked: root.showFilePaths
                 onToggled: root.showFilePaths = checked
@@ -403,28 +405,39 @@ Item {
                     anchors.margins: 10
                     spacing: 6
 
-                    RowLayout {
+                    GridLayout {
                         Layout.fillWidth: true
-                        spacing: 10
-                        AppCheckBox {
-                            id: includeBox
-                            text: card.comp.label
-                            font.weight: Font.DemiBold
-                            checked: card.on
-                            onToggled: root.setOn(card.comp, checked)
+                        columns: card.width >= 520 ? 2 : 1
+                        columnSpacing: 10
+                        rowSpacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            AppCheckBox {
+                                id: includeBox
+                                text: card.comp.label
+                                font.weight: Font.DemiBold
+                                checked: card.on
+                                onToggled: root.setOn(card.comp, checked)
+                            }
+                            Tag {
+                                visible: !!card.comp.experimental
+                                text: "experimental"
+                                tone: AppTheme.warning
+                                Layout.minimumWidth: implicitWidth
+                            }
+                            Item { Layout.fillWidth: true }
                         }
-                        Tag {
-                            visible: !!card.comp.experimental
-                            text: "experimental"
-                            tone: AppTheme.warning
-                            Layout.minimumWidth: implicitWidth
-                        }
-                        Item { Layout.fillWidth: true }
+
                         AppComboBox {
                             id: optionCombo
                             enabled: card.on
-                            implicitWidth: 360
-                            popupMinWidth: 420
+                            Layout.fillWidth: card.width < 520
+                            Layout.preferredWidth: card.width >= 520 ? Math.min(340, Math.max(220, Math.round(card.width * 0.56))) : -1
+                            Layout.minimumWidth: 160
+                            Layout.alignment: card.width >= 520 ? Qt.AlignRight : Qt.AlignLeft
+                            popupMinWidth: 380
                             subtitleRole: "subtitle"
                             textRole: "text"
                             valueRole: "value"
@@ -518,12 +531,13 @@ Item {
             Label {
                 id: totalLabel
                 readonly property var t: root.totals()
+                Layout.fillWidth: true
+                elide: Text.ElideRight
                 text: t.n + " of " + t.of + " parts  ·  " + t.files + (t.files === 1 ? " file" : " files")
                     + "  ·  " + AppTheme.bytes(t.bytes)
                 color: AppTheme.text
                 font.weight: Font.DemiBold
             }
-            Item { Layout.fillWidth: true }
             AppButton {
                 text: "Download"
                 primary: true

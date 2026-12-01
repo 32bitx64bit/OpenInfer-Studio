@@ -9,11 +9,18 @@ TextField {
 
     Accessible.name: searchLabel
     leftPadding: 32
+    rightPadding: 12
+    topPadding: 8
+    bottomPadding: 8
+    implicitWidth: 200
+    implicitHeight: 36
     selectByMouse: true
     color: AppTheme.text
     placeholderTextColor: AppTheme.textFaint
 
     background: Rectangle {
+        implicitWidth: 200
+        implicitHeight: 36
         radius: AppTheme.radiusSmall
         color: AppTheme.surface
         border.width: 1

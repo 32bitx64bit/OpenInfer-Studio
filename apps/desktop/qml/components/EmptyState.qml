@@ -45,7 +45,10 @@ ColumnLayout {
         text: root.title
         font.pixelSize: AppTheme.fontTitle
         color: AppTheme.textDim
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignHCenter
         Layout.alignment: Qt.AlignHCenter
+        Layout.fillWidth: true
     }
     Label {
         text: root.hint

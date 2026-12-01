@@ -1,66 +1,68 @@
 pragma Singleton
 import QtQuick
 
-// OpenInfer Studio theme. Semantic tokens keep a calm, focused interface
-// consistent across light, dark and system appearances.
+// OpenInfer Studio 2.0 theme. High-clarity surfaces, calm hierarchy,
+// dedicated looped-architecture accent, and readable 12px+ typography.
 QtObject {
     // mode: "system" | "dark" | "light"
     property string mode: "system"
     readonly property bool dark: mode === "dark"
         || (mode === "system" && Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
-    // Surfaces
-    readonly property color bg:        dark ? "#0f1419" : "#f6f8fa"
-    readonly property color bgAlt:     dark ? "#151c23" : "#eef2f5"
-    readonly property color surface:   dark ? "#1a232c" : "#ffffff"
-    readonly property color surfaceHi: dark ? "#25313c" : "#f1f5f7"
-    readonly property color surfaceHover: dark ? "#202b35" : "#e8f0f1"
-    readonly property color surfaceSelected: dark ? "#173a38" : "#dff3ef"
-    readonly property color border:    dark ? "#2d3a46" : "#d5dfe4"
-    readonly property color borderFocus: dark ? "#4dd8c8" : "#0d8a7d"
-    readonly property color overlay:   dark ? "#cc000000" : "#66000000"
+    // Surfaces (depth-layered for clean visual separation)
+    readonly property color bg:              dark ? "#0c1116" : "#f5f7fa"
+    readonly property color bgAlt:           dark ? "#121820" : "#edf1f5"
+    readonly property color sidebar:         dark ? "#10161d" : "#eef2f6"
+    readonly property color content:         dark ? "#141b24" : "#f9fbfc"
+    readonly property color surface:         dark ? "#17202a" : "#ffffff"
+    readonly property color surfaceHi:       dark ? "#202b38" : "#f0f4f8"
+    readonly property color surfaceHover:    dark ? "#1d2834" : "#e7eef3"
+    readonly property color surfaceSelected: dark ? "#143736" : "#dcf2ee"
+    readonly property color border:          dark ? "#283543" : "#d3dde6"
+    readonly property color borderSubtle:    dark ? "#1e2935" : "#e2eaf0"
+    readonly property color borderFocus:     dark ? "#46d9c8" : "#0b877a"
+    readonly property color overlay:         dark ? "#b805080c" : "#660c141d"
 
     // Text
-    readonly property color text:      dark ? "#e6edf3" : "#1a2330"
-    readonly property color textDim:   dark ? "#9aa8b5" : "#55677a"
-    readonly property color textFaint: dark ? "#67727f" : "#8fa0b0"
+    readonly property color text:            dark ? "#eaf0f6" : "#15202b"
+    readonly property color textDim:         dark ? "#97a6b6" : "#4d6073"
+    readonly property color textFaint:       dark ? "#667687" : "#7e90a3"
 
-    // Accents (original OpenInfer identity: teal/cyan on dark)
-    readonly property color accent:    dark ? "#35c4b5" : "#0d8a7d"
-    readonly property color accentHi:  dark ? "#4dd8c8" : "#0a6e64"
-    readonly property color onAccent:  dark ? "#06251f" : "#ffffff"
+    // Accents (OpenInfer teal/cyan identity + violet loop-core accent)
+    readonly property color accent:          dark ? "#34c6b7" : "#0b877a"
+    readonly property color accentHi:        dark ? "#4de0d0" : "#086b61"
+    readonly property color onAccent:        dark ? "#05221d" : "#ffffff"
+    readonly property color loop:            dark ? "#a78bfa" : "#6d42c7"
 
     // Status
-    readonly property color success:   dark ? "#4cc38a" : "#18794e"
-    readonly property color warning:   dark ? "#e5b45a" : "#a06a00"
-    readonly property color danger:    dark ? "#e06c75" : "#c0392b"
-    readonly property color info:      dark ? "#6aa8e0" : "#2266aa"
+    readonly property color success:         dark ? "#44c789" : "#167a4d"
+    readonly property color warning:         dark ? "#eab454" : "#9c6500"
+    readonly property color danger:          dark ? "#e86872" : "#c23535"
+    readonly property color info:            dark ? "#60a5fa" : "#2563eb"
 
     // Metrics
     readonly property int radius: 10
     readonly property int radiusSmall: 6
-    readonly property int gapTight: 8
+    readonly property int radiusPill: 999
+    readonly property int gapTight: 6
     readonly property int gap: 12
-    readonly property int gapLoose: 20
-    readonly property int padSmall: 12
-    readonly property int pad: 18
-    readonly property int padLarge: 28
+    readonly property int gapLoose: 18
+    readonly property int padSmall: 10
+    readonly property int pad: 16
+    readonly property int padLarge: 24
 
+    readonly property int fontSmall: 12
     readonly property int fontBody: 13
-    readonly property int fontSmall: 11
-    readonly property int fontTitle: 16
-    readonly property int fontHero: 22
+    readonly property int fontTitle: 15
+    readonly property int fontHero: 20
 
-    // Motion — short, purposeful, no bounce. Hover/press use motionFast;
-    // page/enter uses motion; toast/dialog uses motionSlow.
-    readonly property int motionFast: 120
-    readonly property int motion: 180
-    readonly property int motionSlow: 240
-    readonly property int motionPulse: 700
+    // Motion
+    readonly property int motionFast: 110
+    readonly property int motion: 170
+    readonly property int motionSlow: 220
+    readonly property int motionPulse: 750
     readonly property real motionPressScale: 0.98
 
-    // Same RGB as c with alpha 0, so ColorAnimation does not interpolate
-    // through black when fading a fill in or out of "transparent".
     function ghost(c) {
         return Qt.rgba(c.r, c.g, c.b, 0)
     }
@@ -76,24 +78,38 @@ QtObject {
     }
 
     function bytes(n) {
-        if (n === undefined || n === null) return "—"
+        if (n === undefined || n === null || isNaN(n)) return "—"
         const units = ["B", "KiB", "MiB", "GiB", "TiB"]
-        let v = n, i = 0
+        let v = Number(n), i = 0
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
-        return (i === 0 ? v : v.toFixed(1)) + " " + units[i]
+        return (i === 0 ? Math.round(v) : v.toFixed(1)) + " " + units[i]
     }
 
     function tokensPerSec(v) {
-        return v ? v.toFixed(1) + " tok/s" : "—"
+        return v && v > 0 ? Number(v).toFixed(1) + " tok/s" : "—"
     }
 
-    // F32 / F16 / BF16, or unknown (empty). Q8, K-quants, IQ, Unsloth UD, OpenInfer OID, etc. are not.
+    // OS-safe basename helper (handles both POSIX / and Windows \ separators).
+    function baseName(p) {
+        var s = String(p || "")
+        if (!s) return ""
+        var parts = s.split(/[/\\]/)
+        return parts[parts.length - 1] || s
+    }
+
+    // OS-safe file:// URL helper (Windows drive letters need file:///C:/...).
+    function fileUrlForPath(p) {
+        var s = String(p || "").replace(/\\/g, "/")
+        if (!s) return ""
+        if (s.indexOf("file://") === 0) return s
+        if (s.charAt(0) === "/") return "file://" + s
+        return "file:///" + s
+    }
+
     function stripDynamicQuantPrefix(q) {
         var u = String(q || "").toUpperCase()
-        if (u.indexOf("UD-") === 0)
-            return u.substring(3)
-        if (u.indexOf("OID-") === 0)
-            return u.substring(4)
+        if (u.indexOf("UD-") === 0) return u.substring(3)
+        if (u.indexOf("OID-") === 0) return u.substring(4)
         return u
     }
 
@@ -111,17 +127,25 @@ QtObject {
     }
 
     function quantTagTone(q) {
-        if (isUnslothDynamicQuant(q))
-            return warning
-        if (isOpenInferDynamicQuant(q))
-            return accent
+        if (isUnslothDynamicQuant(q)) return warning
+        if (isOpenInferDynamicQuant(q)) return accent
         return info
     }
 
-    // Apply Fusion palette so stock controls inherit the app theme.
+    function badgeTone(badge) {
+        var s = String(badge || "")
+        var u = s.toUpperCase()
+        if (u.indexOf("LOOP") === 0) return loop
+        if (u.indexOf("OID-") === 0) return accent
+        if (u.indexOf("UD-") === 0) return warning
+        if (u === "VISION" || u === "AUDIO" || u === "VISION+AUDIO" || u === "MTP") return info
+        if (u === "IMAGE" || u === "VIDEO") return success
+        if (u === "REASONING") return accentHi
+        return textDim
+    }
+
     function applyPalette(target) {
-        if (!target || !target.palette)
-            return
+        if (!target || !target.palette) return
         target.palette.window = bg
         target.palette.windowText = text
         target.palette.base = surface
@@ -144,20 +168,15 @@ QtObject {
         target.palette.toolTipText = text
     }
 
-    // Repeater/ListView treat a new JS array as a full model reset. Keep the
-    // existing array (and its delegates) when ids and states match so
-    // progress bars are not remounted on every poll.
     function keepRows(current, incoming, key) {
         incoming = incoming || []
         current = current || []
         key = key || "id"
-        if (current.length !== incoming.length)
-            return incoming
+        if (current.length !== incoming.length) return incoming
         for (var i = 0; i < incoming.length; i++) {
             var a = current[i]
             var b = incoming[i]
-            if (!a || !b || a[key] !== b[key] || a.state !== b.state)
-                return incoming
+            if (!a || !b || a[key] !== b[key] || a.state !== b.state) return incoming
         }
         return current
     }
