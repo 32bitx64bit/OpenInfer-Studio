@@ -11,7 +11,7 @@ import (
 )
 
 // CalibrationVersion is the on-disk schema version of a calibration store.
-const CalibrationVersion = 1
+const CalibrationVersion = 2
 
 // Calibration hyper-parameters.
 const (
@@ -383,13 +383,91 @@ func LoadCalibration(r io.Reader, modelID, modelSHA string) (*CalibrationStore, 
 }
 
 // SetCalibration installs a resolved calibration on the estimator. The
-// heuristic path multiplies its loss by the fitted correction; measured and
-// exact paths are untouched. A nil calibration clears it.
+// heuristic path multiplies its loss by the fitted correction. Solve aligns
+// exact estimates to those units across valid overlaps; measured cache values
+// remain untouched. A nil calibration clears it.
 func (e *FallbackEstimator) SetCalibration(c *Calibration) {
 	if e == nil {
 		return
 	}
 	e.calib = c
+	e.exactUnitScale = 0
+	e.disableCalibration = false
+}
+
+// alignExactUnits computes one robust calibrated-heuristic/exact ratio for
+// the whole mixed solve. Only finite, positive entries for bank/candidate
+// overlaps participate. Without an overlap, calibration is disabled for both
+// paths so calibrated heuristics never mix with unaligned exact estimates.
+func (e *FallbackEstimator) alignExactUnits(bank *core.TensorBank, candidates []core.DType) {
+	if e == nil {
+		return
+	}
+	e.exactUnitScale = 0
+	e.disableCalibration = false
+	if e.calib == nil || len(e.exact) == 0 || bank == nil {
+		return
+	}
+	if candidates == nil {
+		candidates = core.QuantDTypes
+	}
+	var ratios []float64
+	for _, t := range bank.Tensors {
+		seen := make(map[core.DType]bool, len(candidates))
+		if !t.Quantizable() {
+			continue
+		}
+		for _, d := range candidates {
+			if seen[d] {
+				continue
+			}
+			seen[d] = true
+			g, ok := d.BaseTensorType().Geometry()
+			if !d.IsQuant() || !ok || t.Shape[0]%g.BlockSize != 0 {
+				continue
+			}
+			if d.RequiresImatrix() && !e.HasImportance(t.Name) {
+				continue
+			}
+			exact, _, ok := e.exactEstimate(t, d, exactUnitAlign)
+			if !ok || !positiveFinite(exact) {
+				continue
+			}
+			heuristic, _ := e.heuristic(t, d)
+			heuristic = e.calibrate(t, d, heuristic)
+			if !positiveFinite(heuristic) {
+				continue
+			}
+			ratio := heuristic / exact
+			if positiveFinite(ratio) {
+				ratios = append(ratios, ratio)
+			}
+		}
+	}
+	if len(ratios) == 0 {
+		e.disableCalibration = true
+		return
+	}
+	sort.Float64s(ratios)
+	mid := len(ratios) / 2
+	median := ratios[mid]
+	if len(ratios)%2 == 0 {
+		median = (ratios[mid-1] + ratios[mid]) / 2
+	}
+	if !positiveFinite(median) {
+		e.disableCalibration = true
+		return
+	}
+	scale := exactUnitAlign * median
+	if !positiveFinite(scale) {
+		e.disableCalibration = true
+		return
+	}
+	e.exactUnitScale = scale
+}
+
+func positiveFinite(v float64) bool {
+	return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // calibrate applies the installed calibration to a heuristic loss.

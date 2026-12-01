@@ -73,6 +73,12 @@ type sensitivityProbe struct {
 	Perplexity float64    `json:"perplexity,omitempty"`
 	Tensors    []string   `json:"tensors"`
 	Elements   uint64     `json:"elements"`
+	// Depth retries record the exact corpus scale and background used by
+	// each bucket so a resumed solve never compares different-length runs.
+	Chunks     int     `json:"chunks,omitempty"`
+	Retried    bool    `json:"retried,omitempty"`
+	Background float64 `json:"background,omitempty"`
+	Error      string  `json:"error,omitempty"`
 }
 
 func (e *Engine) sensitivityPath() string {
@@ -95,11 +101,15 @@ func (e *Engine) probeLogitsPath() string {
 	return filepath.Join(e.workDir(), "baseline-logits-probe.bin")
 }
 
+func (e *Engine) depthRetryLogitsPath() string {
+	return filepath.Join(e.workDir(), "baseline-logits-depth-retry.bin")
+}
+
 // sensitivityEnabled reports whether solve calibrates role sensitivities.
 // Probes need the exact loss table (the per-tensor rung shape), a KLD
 // harness (llama-perplexity + corpus), and the effort or Extra opt-in.
-// Either the evaluation corpus or the disjoint search holdout satisfies the
-// corpus requirement.
+// A verified disjoint search holdout is mandatory; evaluation and final
+// corpora are never used to tune probes.
 func (e *Engine) sensitivityEnabled() bool {
 	if e.Extra.NoSensitivity {
 		return false
@@ -111,10 +121,8 @@ func (e *Engine) sensitivityEnabled() bool {
 	if cfg.Tools.LlamaPerplexity == "" || cfg.Tools.LlamaQuantize == "" {
 		return false
 	}
-	if cfg.EvalCorpus == "" {
-		if _, ok := e.searchCorpusPath(); !ok {
-			return false
-		}
+	if _, ok := e.searchCorpusPath(); !ok {
+		return false
 	}
 	if e.Extra.Sensitivity {
 		return true
@@ -122,11 +130,8 @@ func (e *Engine) sensitivityEnabled() bool {
 	return e.effortProfile().SensitivityProbes
 }
 
-// probeEvalConfig is the short KLD evaluation used for every probe: the
-// tuning-only search holdout when one exists (so probes never tune on the
-// final evaluation corpus), else the run's evaluation corpus, with the
-// context and the effort's probe chunk count — never more chunks than the
-// final validation uses.
+// probeEvalConfig is the short KLD evaluation used for every probe on the
+// tuning-only search holdout. sensitivityEnabled rejects runs without one.
 func (e *Engine) probeEvalConfig() orchestrate.EvalConfig {
 	cfg := e.Run.Config
 	chunks := e.effortProfile().ProbeChunks
@@ -136,12 +141,7 @@ func (e *Engine) probeEvalConfig() orchestrate.EvalConfig {
 	if e.Extra.Chunks > 0 && e.Extra.Chunks < chunks {
 		chunks = e.Extra.Chunks
 	}
-	corpus := cfg.EvalCorpus
-	if path, ok := e.searchCorpusPath(); ok {
-		corpus = path
-	} else {
-		e.warnProbeSharedCorpus()
-	}
+	corpus, _ := e.searchCorpusPath()
 	return orchestrate.EvalConfig{
 		CorpusPath: corpus,
 		CtxSize:    cfg.CtxSize,
@@ -149,15 +149,6 @@ func (e *Engine) probeEvalConfig() orchestrate.EvalConfig {
 		Threads:    cfg.Threads,
 		NGPULayers: -1,
 	}
-}
-
-// warnProbeSharedCorpus prints the shared-corpus warning once per engine.
-func (e *Engine) warnProbeSharedCorpus() {
-	if e.probeSharedCorpusWarned {
-		return
-	}
-	e.probeSharedCorpusWarned = true
-	e.printf("  sensitivity: no distinct search corpus; probes share the evaluation corpus\n")
 }
 
 // sensitivitySignature identifies what the probe results depend on: the
@@ -177,9 +168,9 @@ func (e *Engine) sensitivitySignature(bank *core.TensorBank, evalCfg orchestrate
 		return "", err
 	}
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "v1\x00%s\x00%s\x00%s\x00corpus=%s\x00ctx=%d\x00chunks=%d\x00bg=%s\x00share=%g\x00max=%d\x00",
+	_, _ = fmt.Fprintf(h, "v1\x00%s\x00%s\x00%s\x00corpus=%s\x00ctx=%d\x00chunks=%d\x00bg=%s\x00share=%g\x00max=%d\x00depthRetry=%d\x00",
 		exactSig, pplSHA, qSHA, evalCfg.CorpusPath, evalCfg.CtxSize, evalCfg.Chunks,
-		backgroundDType, minProbeShare, maxProbeRoles)
+		backgroundDType, minProbeShare, maxProbeRoles, depthRetryMultiplier)
 	// The stored probe values change meaning with the tail term.
 	if e.tailProbeEnabled() {
 		_, _ = fmt.Fprintf(h, "tail=%g\x00", probeTailWeight)
@@ -309,28 +300,13 @@ func (e *Engine) calibrateSensitivity(ctx context.Context, bank *core.TensorBank
 			}
 		}
 		if err := e.runSensitivityProbes(ctx, bank, set, evalCfg, capsP, st, todo, kind, kind2); err != nil {
-			// A too-short search holdout only surfaces from the tool: fall
-			// back to the evaluation corpus and re-probe under a fresh
-			// signature so the measurements stay corpus-consistent.
-			if errors.Is(err, errEvalCorpusTooShort) && evalCfg.CorpusPath != e.Run.Config.EvalCorpus {
-				e.warnProbeSharedCorpus()
-				os.RemoveAll(e.probeDir())
-				evalCfg.CorpusPath = e.Run.Config.EvalCorpus
-				signature, serr := e.sensitivitySignature(bank, evalCfg)
-				if serr != nil {
-					return nil, serr
-				}
-				st = newSensitivityState(signature)
-				if err := e.runSensitivityProbes(ctx, bank, set, evalCfg, capsP, st, todo, kind, kind2); err != nil {
-					e.dropProbeScratch(err)
-					return nil, err
-				}
-			} else {
-				// Probe scratch is model-sized; drop it on failure too
-				// (cancellation keeps it so pause/resume can pick up).
-				e.dropProbeScratch(err)
-				return nil, err
+			// Probe scratch is model-sized; cancellation keeps it resumable.
+			e.dropProbeScratch(err)
+			if errors.Is(err, errEvalCorpusTooShort) {
+				e.printf("  WARNING: sensitivity: tuning corpus is too short; skipping probes rather than using evaluation text\n")
+				return nil, nil
 			}
+			return nil, err
 		}
 	}
 	sens := &profile.Sensitivity{Background: *st.Background, Roles: map[string]profile.RoleSensitivity{}, Pinned: st.Pinned}
@@ -386,6 +362,8 @@ func (e *Engine) calibrateSensitivity(ctx context.Context, bank *core.TensorBank
 	os.RemoveAll(e.probeDir())
 	os.Remove(e.probeLogitsPath())
 	os.Remove(e.probeLogitsPath() + ".complete.json")
+	os.Remove(e.depthRetryLogitsPath())
+	os.Remove(e.depthRetryLogitsPath() + ".complete.json")
 	return sens, nil
 }
 
@@ -398,10 +376,13 @@ func (e *Engine) depthProbesEnabled() bool {
 	return e.effortProfile().DepthProbes
 }
 
-// depthStateVersion versions the depth-probe record. v2 probes token-mixer
-// and FFN families separately (keys from profile.DepthKey); v1 records are
-// discarded on load.
-const depthStateVersion = 2
+// depthStateVersion versions the depth-probe record. v3 adds bounded,
+// longer-corpus retries and stores each measurement's matching background.
+// Older bucket records cannot be reinterpreted as retried measurements.
+const (
+	depthStateVersion    = 3
+	depthRetryMultiplier = 4
+)
 
 // depthSplitEnabled reports whether depth probes measure the token-mixer and
 // FFN families separately (two probes per bucket) instead of one combined
@@ -504,7 +485,50 @@ func (e *Engine) runDepthProbes(ctx context.Context, bank *core.TensorBank, set 
 		st.Buckets = map[string]sensitivityProbe{}
 	}
 
+	labelOf := func(p depthProbe) string {
+		if p.family != "" {
+			return fmt.Sprintf("depth %s %d-%d", p.family, p.bucket[0], p.bucket[1])
+		}
+		return fmt.Sprintf("depth %d-%d", p.bucket[0], p.bucket[1])
+	}
 	bgDir := filepath.Join(e.probeDir(), "background")
+	measure := func(p depthProbe, cfg orchestrate.EvalConfig, logits string, background float64) (sensitivityProbe, error) {
+		rec := sensitivityProbe{Role: p.key, Chunks: cfg.Chunks, Background: background}
+		if err := os.MkdirAll(e.probeDir(), 0o755); err != nil {
+			return rec, err
+		}
+		// One keep-set per distinct probe dtype.
+		byDType := map[core.DType]map[string]struct{}{}
+		for name, d := range p.dtypes {
+			if byDType[d] == nil {
+				byDType[d] = map[string]struct{}{}
+			}
+			byDType[d][name] = struct{}{}
+		}
+		var dts []core.DType
+		for d := range byDType {
+			dts = append(dts, d)
+		}
+		sort.Slice(dts, func(i, j int) bool { return dts[i] < dts[j] })
+		depthDir := filepath.Join(e.probeDir(), p.key)
+		if err := e.runSparseTrimmedAnchorJobs(ctx, dts,
+			func(d core.DType) (map[string]struct{}, error) { return copyKeep(byDType[d]), nil },
+			depthDir, "meta.json"); err != nil {
+			return rec, err
+		}
+		m, err := e.evalProbeModel(ctx, bank, set, cfg, capsP, logits, p.key, p.dtypes, []string{bgDir, depthDir})
+		os.RemoveAll(depthDir)
+		if err != nil {
+			return rec, err
+		}
+		rec.KLD, rec.Perplexity = e.probeValue(m), m.Perplexity
+		return rec, nil
+	}
+	reliable := func(rec sensitivityProbe) bool {
+		kld := rec.KLD - rec.Background
+		return rec.Error == "" && kld > minProbeMargin*rec.Background && kld > 1e-6
+	}
+
 	missing := 0
 	for _, p := range plan {
 		if _, ok := st.Buckets[p.key]; !ok {
@@ -512,69 +536,119 @@ func (e *Engine) runDepthProbes(ctx context.Context, bank *core.TensorBank, set 
 		}
 	}
 	if missing > 0 {
-		if err := os.MkdirAll(e.probeDir(), 0o755); err != nil {
-			return nil, nil
-		}
 		for done, p := range plan {
 			if _, ok := st.Buckets[p.key]; ok {
 				continue
 			}
-			label := fmt.Sprintf("depth %d-%d", p.bucket[0], p.bucket[1])
-			if p.family != "" {
-				label = fmt.Sprintf("depth %s %d-%d", p.family, p.bucket[0], p.bucket[1])
-			}
-			e.obsProgress(core.StageSolve, float64(done)/float64(len(plan)), "sensitivity: "+label)
-			// One keep-set per distinct probe dtype.
-			byDType := map[core.DType]map[string]struct{}{}
-			for name, d := range p.dtypes {
-				if byDType[d] == nil {
-					byDType[d] = map[string]struct{}{}
-				}
-				byDType[d][name] = struct{}{}
-			}
-			var dts []core.DType
-			for d := range byDType {
-				dts = append(dts, d)
-			}
-			sort.Slice(dts, func(i, j int) bool { return dts[i] < dts[j] })
-			depthDir := filepath.Join(e.probeDir(), p.key)
-			if err := e.runSparseTrimmedAnchorJobs(ctx, dts,
-				func(d core.DType) (map[string]struct{}, error) { return copyKeep(byDType[d]), nil },
-				depthDir, "meta.json"); err != nil {
-				if isCancel(err) {
-					return nil, err
-				}
-				e.printf("  sensitivity: %s probe failed: %v\n", label, err)
-				continue
-			}
-			m, err := e.evalProbeModel(ctx, bank, set, evalCfg, capsP, e.probeLogitsPath(), p.key, p.dtypes,
-				[]string{bgDir, depthDir})
-			os.RemoveAll(depthDir)
+			e.obsProgress(core.StageSolve, float64(done)/float64(len(plan)), "sensitivity: "+labelOf(p))
+			rec, err := measure(p, evalCfg, e.probeLogitsPath(), sens.Background)
 			if err != nil {
 				if isCancel(err) {
 					return nil, err
 				}
-				e.printf("  sensitivity: %s eval failed: %v\n", label, err)
-				continue
+				rec.Error = err.Error()
 			}
-			st.Buckets[p.key] = sensitivityProbe{
-				Role: p.key, KLD: e.probeValue(m), Perplexity: m.Perplexity,
-			}
+			st.Buckets[p.key] = rec
 			if err := save(); err != nil {
-				return nil, nil
+				return nil, err
 			}
 		}
 	}
 
-	// ComputeDepthModel wants background-corrected KLD. Unlike role
-	// probes, a bucket at the noise floor is dropped rather than floored:
-	// a single-layer family bucket can legitimately sit near the
-	// background, and a floored value would inflate its factor. A dropped
-	// bucket interpolates from its neighbours.
+	// A short probe at the noise floor is not evidence that a bucket is
+	// insensitive. Retry it once on four times as many tuning chunks, with a
+	// fresh baseline and background measured at exactly the same scale.
+	var retries []depthProbe
+	for _, p := range plan {
+		rec := st.Buckets[p.key]
+		if !rec.Retried && !reliable(rec) {
+			retries = append(retries, p)
+		}
+	}
+	if len(retries) > 0 {
+		retryCfg := evalCfg
+		retryCfg.Chunks *= depthRetryMultiplier
+		retryLogits := e.depthRetryLogitsPath()
+		markRetryFailure := func(err error) error {
+			for _, p := range retries {
+				rec := st.Buckets[p.key]
+				rec.Role, rec.Chunks, rec.Retried = p.key, retryCfg.Chunks, true
+				rec.Error = err.Error()
+				st.Buckets[p.key] = rec
+			}
+			return save()
+		}
+		if !e.recordedLogits(retryLogits, retryCfg, capsP) {
+			e.obsProgress(core.StageSolve, 0, "sensitivity: extended depth baseline")
+			if _, _, err := e.captureBaselineLogits(ctx, retryCfg, capsP, retryLogits, "sensitivity depth retry baseline eval"); err != nil {
+				if isCancel(err) {
+					return nil, err
+				}
+				if err := markRetryFailure(fmt.Errorf("extended baseline: %w", err)); err != nil {
+					return nil, err
+				}
+				retries = nil
+			}
+		}
+		var retryBackground float64
+		if len(retries) > 0 {
+			m, err := e.evalProbeModel(ctx, bank, set, retryCfg, capsP, retryLogits, "background-depth-retry", nil, []string{bgDir})
+			if err != nil {
+				if isCancel(err) {
+					return nil, err
+				}
+				if err := markRetryFailure(fmt.Errorf("extended background: %w", err)); err != nil {
+					return nil, err
+				}
+				retries = nil
+			} else {
+				retryBackground = e.probeValue(m)
+			}
+		}
+		for done, p := range retries {
+			e.obsProgress(core.StageSolve, float64(done)/float64(len(retries)), "sensitivity: retry "+labelOf(p))
+			rec, err := measure(p, retryCfg, retryLogits, retryBackground)
+			rec.Retried = true
+			if err != nil {
+				if isCancel(err) {
+					return nil, err
+				}
+				rec.Error = err.Error()
+			}
+			st.Buckets[p.key] = rec
+			if err := save(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// ComputeDepthModel wants background-corrected KLD. Unresolved buckets
+	// remain absent so it can interpolate available knots; an empty set is an
+	// explicit, warned flat fallback rather than a silent dropped probe.
 	measured := map[string]float64{}
-	for key, p := range st.Buckets {
-		if kld := p.KLD - sens.Background; kld > minProbeMargin*sens.Background && kld > 1e-6 {
-			measured[key] = kld
+	reasons := map[string]string{}
+	for _, p := range plan {
+		rec, ok := st.Buckets[p.key]
+		if ok && reliable(rec) {
+			measured[p.key] = rec.KLD - rec.Background
+			continue
+		}
+		switch {
+		case !ok:
+			reasons[p.key] = "no measurement"
+		case rec.Error != "":
+			reasons[p.key] = "retry failed: " + rec.Error
+		default:
+			reasons[p.key] = fmt.Sprintf("low signal after retry (kld %.6g, background %.6g)", rec.KLD, rec.Background)
+		}
+	}
+	fallback := "interpolating from available depth knots"
+	if len(measured) == 0 {
+		fallback = "using flat depth fallback"
+	}
+	for _, p := range plan {
+		if reason := reasons[p.key]; reason != "" {
+			e.printf("  sensitivity: WARNING: %s: %s; %s\n", labelOf(p), reason, fallback)
 		}
 	}
 	return profile.ComputeDepthModel(bank, buckets, sens.Roles, measured, sens.Background), nil

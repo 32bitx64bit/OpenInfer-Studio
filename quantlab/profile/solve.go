@@ -19,14 +19,9 @@ type upgradeStep struct {
 	bytesInc uint64     // byte increase
 }
 
-// betterUpgrade implements the deterministic upgrade ranking: larger
-// absolute loss decrease, then higher gain (loss/byte), then smaller byte
-// increase, then tensor name ascending, then target dtype ascending.
-//
-// Discrete RD with mixed tensor sizes cannot rank on gain alone: a swarm of
-// slightly-better-gain small tensors spends the budget in fragments that no
-// longer fit one large fused projection. Loss is already element-weighted,
-// so lossDec prefers tensors that actually move model distortion.
+// betterUpgrade implements the deterministic upgrade ranking: larger gain
+// (loss decrease per byte), then larger absolute loss decrease, then smaller
+// byte increase, tensor name ascending, and target dtype ascending.
 // firstBest marks the initial "no best yet" state (kept explicit so callers
 // never index an empty best). The final target comparison always references
 // the CURRENT best option's target, so banks with duplicate tensor names
@@ -36,10 +31,10 @@ func betterUpgrade(cand, best upgradeStep, firstBest bool) bool {
 	switch {
 	case firstBest:
 		return true
-	case cand.lossDec != best.lossDec:
-		return cand.lossDec > best.lossDec
 	case cand.gain != best.gain:
 		return cand.gain > best.gain
+	case cand.lossDec != best.lossDec:
+		return cand.lossDec > best.lossDec
 	case cand.bytesInc != best.bytesInc:
 		return cand.bytesInc < best.bytesInc
 	case cand.name != best.name:
@@ -86,12 +81,10 @@ type solverState struct {
 //  2. Start from the cheapest legal assignment (MinBytes). If even that
 //     exceeds the budget, return *InfeasibleError with the feasibility
 //     envelope.
-//  3. Repeatedly apply the single frontier step-up with the largest
-//     absolute loss decrease that still fits the remaining budget. Loss is
-//     element-weighted, so this is architecture-agnostic: fused / SSM /
-//     wide-FFN tensors are not packed out by a swarm of smaller names with
-//     slightly better loss-per-byte. Gain (Δloss/Δbyte) breaks ties, then
-//     smaller byte increase, tensor name, target dtype.
+//  3. Repeatedly apply the single frontier step-up with the largest loss
+//     decrease per byte that still fits the remaining budget. Absolute loss
+//     decrease breaks gain ties, followed by smaller byte increase, tensor
+//     name, and target dtype.
 //  4. The loop terminates when no upgrade fits, so leftover budget is
 //     automatically refilled to the best marginal use (no further greedy
 //     repair pass is needed).
@@ -121,6 +114,7 @@ func Solve(req Request) (*Result, error) {
 	if cands == nil {
 		cands = core.QuantDTypes
 	}
+	est.alignExactUnits(req.Bank, cands)
 	confPenalty := req.ConfidencePenalty
 	if confPenalty == 0 {
 		confPenalty = DefaultConfidencePenalty
@@ -250,6 +244,9 @@ func assembleResult(req Request, set *anchor.Set, states []solverState,
 			Target:        o.Target,
 			BitsPerWeight: float64(o.Bytes) * 8.0 / float64(req.Bank.Tensors[i].Elements),
 		})
+	}
+	if total > effective {
+		return nil, fmt.Errorf("profile: solver produced %d bytes above effective budget %d", total, effective)
 	}
 
 	id := req.ProfileID

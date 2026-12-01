@@ -29,14 +29,20 @@ type PlanOptions struct {
 	LlamaPerplexity string
 	LlamaImatrix    string
 	ImatrixFile     string
-	CalibrationDir  string
-	Threads         int
-	CtxSize         int
-	Chunks          int
-	Gates           []core.QualityGate
+	// NoImatrix disables automatic generation and excludes IQ rungs.
+	NoImatrix      bool
+	CalibrationDir string
+	Threads        int
+	CtxSize        int
+	Chunks         int
+	Gates          []core.QualityGate
 	// GatesOptOut is the explicit "-gates none": no gates, and no
 	// effort-profile defaults.
 	GatesOptOut bool
+	// GatesReportOnly preserves legacy publish-on-gate-failure behavior.
+	GatesReportOnly bool
+	// LegacyRefineGain requires the old 1% holdout improvement threshold.
+	LegacyRefineGain bool
 	// Effort names the preset ("fast", "profiled", "deep"; empty = profiled)
 	// supplying defaults for every knob not explicitly set.
 	Effort string
@@ -63,6 +69,7 @@ type PlanOptions struct {
 	Sensitivity           bool
 	NoSensitivity         bool
 	LegacyExactTable      bool
+	HardAnchorFloors      bool
 	NoDepthProbes         bool
 	NoDepthSplit          bool
 	NoTwoRung             bool
@@ -195,11 +202,11 @@ func Plan(opts PlanOptions) (*state.Run, error) {
 			ctxSize = profile.EvalCtx
 		}
 	}
-	// Refinement tunes on a holdout distinct from the evaluation corpus, so
-	// corpora built from raw .txt sources reserve one when it will run. An
-	// existing manifest-based calibration dir is always used verbatim.
-	needSearch := profile.Refine && !opts.NoRefine
-	calibCorpus, searchCorpus, evalCorpus, err := prepareCorpora(opts.CalibrationDir, needSearch)
+	// Tuning uses a holdout disjoint from evaluation. Deep additionally reserves
+	// a fourth corpus for its independent emit-time validation pass.
+	needSearch := (profile.Refine && !opts.NoRefine) ||
+		((profile.SensitivityProbes && !opts.NoSensitivity) || opts.Sensitivity)
+	calibCorpus, searchCorpus, evalCorpus, finalCorpus, finalIssue, err := prepareCorpora(opts.CalibrationDir, needSearch, effort == EffortDeep)
 	if err != nil {
 		return nil, err
 	}
@@ -223,20 +230,24 @@ func Plan(opts PlanOptions) (*state.Run, error) {
 			LlamaPerplexity: opts.LlamaPerplexity,
 			LlamaImatrix:    opts.LlamaImatrix,
 		},
-		ImatrixPath:         opts.ImatrixFile,
-		CalibrationCorpus:   calibCorpus,
-		SearchCorpus:        searchCorpus,
-		EvalCorpus:          evalCorpus,
-		DomainEvalCorpora:   domainCorpora,
-		BudgetBytes:         budget,
-		TargetBPW:           opts.TargetBPW,
-		Threads:             threads,
-		CtxSize:             ctxSize,
-		Gates:               opts.Gates,
-		GatesOptOut:         opts.GatesOptOut,
-		Effort:              state.Effort(effort),
-		SearchEnabled:       false,
-		MaxSearchIterations: 0,
+		ImatrixPath:               opts.ImatrixFile,
+		CalibrationCorpus:         calibCorpus,
+		SearchCorpus:              searchCorpus,
+		EvalCorpus:                evalCorpus,
+		FinalCorpus:               finalCorpus,
+		FinalCorpusNonIndependent: finalIssue != "",
+		FinalCorpusWarning:        finalIssue,
+		DomainEvalCorpora:         domainCorpora,
+		BudgetBytes:               budget,
+		TargetBPW:                 opts.TargetBPW,
+		Threads:                   threads,
+		CtxSize:                   ctxSize,
+		Gates:                     opts.Gates,
+		GatesOptOut:               opts.GatesOptOut,
+		GatesReportOnly:           opts.GatesReportOnly,
+		Effort:                    state.Effort(effort),
+		SearchEnabled:             false,
+		MaxSearchIterations:       0,
 	}
 	r, err := state.NewRun(opts.RunID, opts.Now, cfg)
 	if err != nil {
@@ -248,6 +259,9 @@ func Plan(opts PlanOptions) (*state.Run, error) {
 	}
 	fmt.Fprintf(w, "run %s planned: src=%s budget=%d threads=%d ctx=%d effort=%s search=%v\n",
 		r.RunID, cfg.SourcePath, cfg.BudgetBytes, cfg.Threads, cfg.CtxSize, cfg.Effort, cfg.SearchEnabled)
+	if finalIssue != "" {
+		fmt.Fprintf(w, "  WARNING: deep validation: %s; final validation is non-independent (gates will use evaluation measurements)\n", finalIssue)
+	}
 	if opts.DryRun {
 		fmt.Fprintf(w, "dry-run: checkpoint not written (state dir %s)\n", opts.StateDir)
 		return r, nil
@@ -257,15 +271,16 @@ func Plan(opts PlanOptions) (*state.Run, error) {
 		return nil, err
 	}
 	if chunks > 0 || opts.CSKMaxWorkingSetBytes > 0 ||
-		opts.ExactEstimatorOff || opts.ScaleFold || opts.NoScaleFold ||
+		opts.NoImatrix || opts.ExactEstimatorOff || opts.ScaleFold || opts.NoScaleFold ||
 		opts.Hadamard || opts.NoHadamard || opts.CSK || opts.NoCSK ||
 		opts.FTI || opts.NoFTI || opts.ProbeKLD || opts.NoProbeKLD ||
 		opts.Sensitivity || opts.NoSensitivity ||
-		opts.LegacyExactTable || opts.NoDepthProbes || opts.NoDepthSplit ||
+		opts.LegacyExactTable || opts.HardAnchorFloors || opts.NoDepthProbes || opts.NoDepthSplit ||
 		opts.NoTwoRung || opts.NoPricedPins || opts.NoEmbedRowFloor ||
-		opts.NoTailProbe || opts.NoRefine {
+		opts.NoTailProbe || opts.NoRefine || opts.LegacyRefineGain {
 		e := &Engine{Store: store, Run: r, Extra: ExtraConfig{
 			Chunks:                chunks,
+			NoImatrix:             opts.NoImatrix,
 			ExactEstimatorOff:     opts.ExactEstimatorOff,
 			ScaleFold:             opts.ScaleFold,
 			NoScaleFold:           opts.NoScaleFold,
@@ -281,6 +296,7 @@ func Plan(opts PlanOptions) (*state.Run, error) {
 			Sensitivity:           opts.Sensitivity,
 			NoSensitivity:         opts.NoSensitivity,
 			LegacyExactTable:      opts.LegacyExactTable,
+			HardAnchorFloors:      opts.HardAnchorFloors,
 			NoDepthProbes:         opts.NoDepthProbes,
 			NoDepthSplit:          opts.NoDepthSplit,
 			NoTwoRung:             opts.NoTwoRung,
@@ -288,6 +304,7 @@ func Plan(opts PlanOptions) (*state.Run, error) {
 			NoEmbedRowFloor:       opts.NoEmbedRowFloor,
 			NoTailProbe:           opts.NoTailProbe,
 			NoRefine:              opts.NoRefine,
+			LegacyRefineGain:      opts.LegacyRefineGain,
 		}}
 		if err := e.saveExtra(); err != nil {
 			return nil, fmt.Errorf("pipeline: write extra config: %w", err)
@@ -315,27 +332,45 @@ func ggufElements(path string) (uint64, error) {
 	return elems, nil
 }
 
-// prepareCorpora resolves the calibration directory: an existing
-// calibrate.Manifest plus corpora is used verbatim; otherwise the directory's
-// .txt files are built into calibration/evaluation corpora via calibrate.
-func prepareCorpora(dir string, needSearch bool) (calib, search, eval string, err error) {
+// prepareCorpora resolves the calibration directory. Existing manifests are
+// used verbatim after record-level disjointness validation; raw .txt sources
+// are partitioned into calibration, tuning, evaluation and (for Deep) final
+// holdouts. Small sources degrade by dropping final, then tuning, never by
+// reusing a partition. When a requested final holdout cannot be built,
+// finalIssue names the cause so the plan can warn and mark gates
+// non-independent instead of silently reusing evaluation.
+func prepareCorpora(dir string, needSearch, needFinal bool) (calib, search, eval, final, finalIssue string, err error) {
+	calib = filepath.Join(dir, "calibration.txt")
+	search = filepath.Join(dir, "search.txt")
+	eval = filepath.Join(dir, "evaluation.txt")
+	final = filepath.Join(dir, "final.txt")
 	if _, statErr := os.Stat(filepath.Join(dir, "manifest.json")); statErr == nil {
-		calib = filepath.Join(dir, "calibration.txt")
-		searchPath := filepath.Join(dir, "search.txt")
-		eval = filepath.Join(dir, "evaluation.txt")
 		for name, p := range map[string]string{"calibration.txt": calib, "evaluation.txt": eval} {
-			if _, err := os.Stat(p); err != nil {
-				return "", "", "", fmt.Errorf("pipeline: calibration dir manifest exists but %s is missing", name)
+			if st, err := os.Stat(p); err != nil || st.IsDir() || st.Size() == 0 {
+				return "", "", "", "", "", fmt.Errorf("pipeline: calibration dir manifest exists but %s is missing or empty", name)
 			}
 		}
-		if st, err := os.Stat(searchPath); err == nil && !st.IsDir() && st.Size() > 0 {
-			search = searchPath
+		for _, p := range []string{search, final} {
+			if st, err := os.Stat(p); err != nil || st.IsDir() || st.Size() == 0 {
+				switch p {
+				case search:
+					search = ""
+				case final:
+					final = ""
+				}
+			}
 		}
-		return calib, search, eval, nil
+		if needFinal && final == "" {
+			finalIssue = "calibration manifest has no final.txt (missing or empty)"
+		}
+		if err := validateDisjointCorpora(calib, search, eval, final); err != nil {
+			return "", "", "", "", "", err
+		}
+		return calib, search, eval, final, finalIssue, nil
 	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return "", "", "", fmt.Errorf("pipeline: -calibration-dir: %w", err)
+		return "", "", "", "", "", fmt.Errorf("pipeline: -calibration-dir: %w", err)
 	}
 	var texts []string
 	for _, ent := range ents {
@@ -344,49 +379,72 @@ func prepareCorpora(dir string, needSearch bool) (calib, search, eval string, er
 		}
 		data, err := os.ReadFile(filepath.Join(dir, ent.Name()))
 		if err != nil {
-			return "", "", "", err
+			return "", "", "", "", "", err
 		}
 		if len(data) > 0 {
 			texts = append(texts, splitCorpusText(string(data))...)
 		}
 	}
 	if len(texts) == 0 {
-		return "", "", "", fmt.Errorf("pipeline: -calibration-dir %s has no manifest.json and no .txt source files", dir)
+		return "", "", "", "", "", fmt.Errorf("pipeline: -calibration-dir %s has no manifest.json and no .txt source files", dir)
 	}
-	cfg := &calibrate.Config{
-		Domains: []calibrate.DomainSpec{
-			{Source: calibrate.SliceSource(calibrate.DomainGeneral, texts)},
-		},
-		Seed:           42,
-		CalibPercent:   80,
-		MaxRecordBytes: 32 << 20,
-		MinRecords:     1,
-		MinTokens:      1,
+	requestedFinal := needFinal
+	attempts := [][2]bool{{needSearch, needFinal}}
+	if needFinal {
+		attempts = append(attempts, [2]bool{needSearch, false})
 	}
 	if needSearch {
-		cfg.SearchPercent = 10
+		attempts = append(attempts, [2]bool{false, false})
 	}
-	if _, _, err := calibrate.Build(context.Background(), dir, cfg); err != nil {
-		if !needSearch {
-			return "", "", "", fmt.Errorf("pipeline: building calibration corpora: %w", err)
+	var finalErr error
+	for _, attempt := range attempts {
+		withSearch, withFinal := attempt[0], attempt[1]
+		if !withSearch {
+			_ = os.Remove(search)
 		}
-		// Too few records for a tuning holdout: keep the historical
-		// calibration/evaluation split (refinement then skips). Sources
-		// are one-shot iterators, so the retry gets a fresh one.
-		cfg.SearchPercent = 0
-		cfg.Domains = []calibrate.DomainSpec{
-			{Source: calibrate.SliceSource(calibrate.DomainGeneral, texts)},
+		if !withFinal {
+			_ = os.Remove(final)
 		}
-		os.Remove(filepath.Join(dir, "search.txt"))
-		if _, _, err := calibrate.Build(context.Background(), dir, cfg); err != nil {
-			return "", "", "", fmt.Errorf("pipeline: building calibration corpora: %w", err)
+		cfg := &calibrate.Config{
+			Domains: []calibrate.DomainSpec{{Source: calibrate.SliceSource(calibrate.DomainGeneral, texts)}},
+			Seed:    42, CalibPercent: 80, MaxRecordBytes: 32 << 20, MinRecords: 1, MinTokens: 1,
+		}
+		if withSearch {
+			cfg.SearchPercent = 10
+		}
+		if withFinal {
+			cfg.FinalPercent = 10
+			if withSearch {
+				cfg.FinalPercent = 5
+			}
+		}
+		if _, _, err = calibrate.Build(context.Background(), dir, cfg); err == nil {
+			needSearch, needFinal = withSearch, withFinal
+			break
+		}
+		if withFinal {
+			finalErr = err
 		}
 	}
-	search = filepath.Join(dir, "search.txt")
-	if st, err := os.Stat(search); err != nil || st.IsDir() || st.Size() == 0 {
+	if err != nil {
+		return "", "", "", "", "", fmt.Errorf("pipeline: building calibration corpora: %w", err)
+	}
+	if !needSearch {
 		search = ""
 	}
-	return filepath.Join(dir, "calibration.txt"), search, filepath.Join(dir, "evaluation.txt"), nil
+	if !needFinal {
+		final = ""
+	}
+	if requestedFinal && final == "" {
+		finalIssue = "insufficient unique records to reserve a disjoint final holdout"
+		if finalErr != nil {
+			finalIssue += ": " + finalErr.Error()
+		}
+	}
+	if err := validateDisjointCorpora(calib, search, eval, final); err != nil {
+		return "", "", "", "", "", err
+	}
+	return calib, search, eval, final, finalIssue, nil
 }
 
 func splitCorpusText(text string) []string {

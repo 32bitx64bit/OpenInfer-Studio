@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"quantlab/core"
+	"quantlab/kld"
 )
 
 // cacheFrom builds a measured cache with synthetic per-weight losses for
@@ -88,6 +89,86 @@ func TestFitCalibrationCorrection(t *testing.T) {
 	}
 }
 
+func TestSearchOnlyHistoryDoesNotTrainCalibration(t *testing.T) {
+	bank := smallBank(calMinSamples)
+	cache := NewCache("m", "sha-test")
+	group := core.MoveGroup{ID: "search"}
+	elements := make(map[string]uint64, len(bank.Tensors))
+	for _, td := range bank.Tensors {
+		group.Moves = append(group.Moves, core.Move{TensorName: td.Name, From: core.DTypeQ2_K, To: core.DTypeQ4_K_T})
+		elements[td.Name] = td.Elements
+	}
+	history := []kld.Step{
+		{Kind: "baseline", KLD: 1},
+		{Kind: "solo", Accepted: true, KLD: 0.25, GroupIDs: []string{group.ID}},
+	}
+	if n, err := IngestKLDHistory(cache, history, []core.MoveGroup{group}, elements, "search", time.Unix(0, 0).UTC()); err != nil || n != 0 {
+		t.Fatalf("search ingest = %d, %v; want no absolute losses", n, err)
+	}
+	est := NewFallbackEstimator(nil)
+	est.BindBank(bank)
+	if cal := FitCalibration(bank, cache, est, "search-only"); cal != nil {
+		t.Fatalf("relative search history trained calibration: %+v", cal)
+	}
+}
+
+func doubleCalibration() *Calibration {
+	cal := &Calibration{
+		Features: 10, Beta: make([]float64, 10), Mean: make([]float64, 10), Std: make([]float64, 10),
+		Intercept: math.Log10(2), MinCorr: calCorrMin, MaxCorr: calCorrMax,
+	}
+	cal.Beta[0] = 1 // PredictLog = log10(heuristic) + log10(2).
+	for i := range cal.Std {
+		cal.Std[i] = 1
+	}
+	return cal
+}
+
+func TestSolveAlignsExactAndCalibratedHeuristicUnits(t *testing.T) {
+	bank := smallBank(2)
+	cands := []core.DType{core.DTypeQ4_K_T}
+	plain := NewFallbackEstimator(nil)
+	plain.BindBank(bank)
+	h0, _ := plain.heuristic(bank.Tensors[0], cands[0])
+	h1, _ := plain.heuristic(bank.Tensors[1], cands[0])
+	// The unaligned exact estimate is 0.1*h0. A calibrated overlap therefore
+	// has ratio 20 and aligned exact loss 2*h0.
+	sse := 0.1 * h0 / (exactUnitAlign * plain.role(bank.Tensors[0].Name) * depthFactor(bank.Tensors[0].Name))
+	exact := map[string]map[core.DType]float64{bank.Tensors[0].Name: {cands[0]: sse}}
+	res, err := Solve(Request{
+		Bank: bank, Candidates: cands, ExactLoss: exact, Calibration: doubleCalibration(),
+		ConfidencePenalty: math.SmallestNonzeroFloat64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 2 * (h0 + h1)
+	if math.Abs(res.Diag.TotalLoss-want) > 1e-9*want {
+		t.Fatalf("mixed exact/heuristic loss = %g, want calibrated aligned %g", res.Diag.TotalLoss, want)
+	}
+}
+
+func TestSolveWithoutExactOverlapDisablesCalibration(t *testing.T) {
+	bank := smallBank(2)
+	cands := []core.DType{core.DTypeQ4_K_T}
+	plain := NewFallbackEstimator(nil)
+	plain.BindBank(bank)
+	h0, _ := plain.heuristic(bank.Tensors[0], cands[0])
+	h1, _ := plain.heuristic(bank.Tensors[1], cands[0])
+	exact := map[string]map[core.DType]float64{bank.Tensors[0].Name: {core.DTypeQ2_K: 1}}
+	res, err := Solve(Request{
+		Bank: bank, Candidates: cands, ExactLoss: exact, Calibration: doubleCalibration(),
+		ConfidencePenalty: math.SmallestNonzeroFloat64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := h0 + h1
+	if math.Abs(res.Diag.TotalLoss-want) > 1e-9*want {
+		t.Fatalf("no-overlap loss = %g, want entirely uncalibrated %g", res.Diag.TotalLoss, want)
+	}
+}
+
 func TestCalibrationClamp(t *testing.T) {
 	cal := &Calibration{Features: 1, Beta: []float64{10}, Mean: []float64{0}, Std: []float64{1},
 		Intercept: 0, MinCorr: calCorrMin, MaxCorr: calCorrMax}
@@ -124,6 +205,10 @@ func TestCalibrationStoreRoundTrip(t *testing.T) {
 	}
 	if other != nil {
 		t.Fatal("identity mismatch must yield nil")
+	}
+	old := bytes.Replace(raw, []byte(`"version": 2`), []byte(`"version": 1`), 1)
+	if _, err := LoadCalibration(bytes.NewReader(old), "m", "sha"); err == nil {
+		t.Fatal("pre-fix calibration store version accepted")
 	}
 }
 

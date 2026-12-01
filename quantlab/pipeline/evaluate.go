@@ -108,6 +108,7 @@ func (e *Engine) evaluateProfile(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		prov = provenanceWithTokenCount(prov, m)
 		if err := e.recordMeasurement(core.Measurement{
 			ProfileID: profID,
 			Metric:    core.MetricKLD,
@@ -227,6 +228,7 @@ func (e *Engine) evaluateProfile(ctx context.Context) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			prov = provenanceWithTokenCount(prov, m)
 			if err := e.recordMeasurement(core.Measurement{
 				ProfileID: profID,
 				Metric:    dm,
@@ -306,6 +308,7 @@ func (e *Engine) captureBaselineLogits(ctx context.Context, cfg orchestrate.Eval
 	if err != nil {
 		return orchestrate.EvalMetrics{}, core.Provenance{}, err
 	}
+	prov = provenanceWithTokenCount(prov, metrics)
 	if err := e.writeJSON(path+".complete.json", &logitsCheckpoint{Bytes: st.Size(), Prov: prov}); err != nil {
 		return orchestrate.EvalMetrics{}, core.Provenance{}, fmt.Errorf("%s: checkpoint baseline logits: %w", label, err)
 	}
@@ -333,6 +336,12 @@ func (e *Engine) evalModel(ctx context.Context, cfg orchestrate.EvalConfig, caps
 		return orchestrate.EvalMetrics{}, err
 	}
 	return m, nil
+}
+
+func provenanceWithTokenCount(prov core.Provenance, m orchestrate.EvalMetrics) core.Provenance {
+	prov.EvaluatedTokens = m.EvaluatedTokens
+	prov.HasEvaluatedTokens = m.HasEvaluatedTokens
+	return prov
 }
 
 func (e *Engine) newEvalProvenance(cfg orchestrate.EvalConfig, caps *orchestrate.Capabilities) (core.Provenance, error) {

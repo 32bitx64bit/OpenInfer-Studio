@@ -115,6 +115,16 @@ type RunConfig struct {
 	// checkpoints can load and fail with an actionable runtime error.
 	SearchCorpus string `json:"searchCorpus,omitempty"`
 	EvalCorpus   string `json:"evalCorpus"`
+	// FinalCorpus is a fourth, independent holdout used only by Deep final
+	// validation. Empty retains compatibility with older calibration manifests.
+	FinalCorpus string `json:"finalCorpus,omitempty"`
+	// FinalCorpusNonIndependent records that a Deep plan requested a disjoint
+	// final holdout but could not reserve one. Emit falls back to evaluation
+	// measurements and flags them non-independent; never blocks publication by
+	// itself.
+	FinalCorpusNonIndependent bool `json:"finalCorpusNonIndependent,omitempty"`
+	// FinalCorpusWarning explains why the final holdout is unavailable.
+	FinalCorpusWarning string `json:"finalCorpusWarning,omitempty"`
 	// DomainEvalCorpora freezes the expected final-validation domain set at
 	// plan time so a changed manifest cannot silently shrink gate coverage.
 	DomainEvalCorpora map[string]string `json:"domainEvalCorpora,omitempty"`
@@ -141,6 +151,9 @@ type RunConfig struct {
 	// GatesOptOut records an explicit "-gates none": no gates are configured
 	// and no effort-profile defaults are applied.
 	GatesOptOut bool `json:"gatesOptOut,omitempty"`
+	// GatesReportOnly retains the legacy behavior: write a failed gate report
+	// and publish anyway. The default blocks publication on failed/missing gates.
+	GatesReportOnly bool `json:"gatesReportOnly,omitempty"`
 	// Effort selects the preset profile supplying defaults for knobs left
 	// unset (search bounds, eval chunks, gates, kld engine tuning). Empty
 	// means profiled.
@@ -177,6 +190,9 @@ func (c RunConfig) Validate() error {
 	}
 	if c.SearchCorpus != "" && !filepath.IsAbs(c.SearchCorpus) {
 		return fmt.Errorf("state: searchCorpus must be absolute")
+	}
+	if c.FinalCorpus != "" && !filepath.IsAbs(c.FinalCorpus) {
+		return fmt.Errorf("state: finalCorpus must be absolute")
 	}
 	for domain, path := range c.DomainEvalCorpora {
 		if domain == "" || path == "" || !filepath.IsAbs(path) {

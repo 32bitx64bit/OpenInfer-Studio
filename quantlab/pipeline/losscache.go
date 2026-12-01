@@ -69,8 +69,8 @@ func (e *Engine) saveLossCache(c *profile.Cache) error {
 	return write(e.lossCacheStorePath())
 }
 
-// ingestSearchLossCache attributes accepted KLD search steps into the measured
-// loss cache. Empty SearchHistory is a no-op. Errors are logged, never fatal.
+// ingestSearchLossCache retains the pipeline hook without converting relative
+// search KLD into absolute losses. Empty SearchHistory is a no-op.
 func (e *Engine) ingestSearchLossCache() error {
 	if e.Run == nil || len(e.Run.SearchHistory) == 0 {
 		return nil

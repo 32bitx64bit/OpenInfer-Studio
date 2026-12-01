@@ -101,30 +101,50 @@ func TestEstimateScalesWithElements(t *testing.T) {
 	}
 }
 
-func TestSolveDoesNotStarveLargeTensors(t *testing.T) {
-	// Architecture-agnostic RD: a 32× larger fused projection must receive
-	// bits at a 3.5-ish bpw budget instead of remaining at Q2 while a small
-	// attn_v soaks the allocation. Name class must not override size.
-	small := weightTD("blk.2.attn_v.weight", 256, 256)
-	huge := weightTD("blk.2.attn_qkv.weight", 256, 256*32)
-	bank := &core.TensorBank{SourcePath: "/m.gguf", ModelID: "size", Tensors: []core.TensorDesc{small, huge}}
-	set, err := anchor.Derive(bank, nil, anchor.Policy{})
-	if err != nil {
-		t.Fatal(err)
+func TestSolveRanksUpgradesByLossPerByte(t *testing.T) {
+	a := weightTD("blk.2.attn_q.weight", 256, 256)
+	b := weightTD("blk.2.attn_v.weight", 256, 256)
+	c := weightTD("blk.2.attn_output.weight", 256, 256)
+	bank := &core.TensorBank{SourcePath: "/m.gguf", ModelID: "gain", Tensors: []core.TensorDesc{a, b, c}}
+	n := float64(a.Elements)
+	cache := measuredCache(t, map[string]map[core.DType]float64{
+		// Intermediate rungs duplicate an adjacent loss and are Pareto-pruned.
+		a.Name: {core.DTypeQ2_K: 100 / n, core.DTypeQ3_K: 100 / n, core.DTypeQ4_K_T: 0, core.DTypeQ6_K: 0},
+		b.Name: {core.DTypeQ2_K: 120 / n, core.DTypeQ3_K: 120 / n, core.DTypeQ4_K_T: 120 / n, core.DTypeQ6_K: 0},
+		c.Name: {core.DTypeQ2_K: 1 / n, core.DTypeQ3_K: 0, core.DTypeQ4_K_T: 0, core.DTypeQ6_K: 0},
+	})
+	q2a, _ := core.DTypeQ2_K.ExactBytes(a.Elements)
+	q4a, _ := core.DTypeQ4_K_T.ExactBytes(a.Elements)
+	q2b, _ := core.DTypeQ2_K.ExactBytes(b.Elements)
+	q6b, _ := core.DTypeQ6_K.ExactBytes(b.Elements)
+	q2c, _ := core.DTypeQ2_K.ExactBytes(c.Elements)
+	incA, incB := q4a-q2a, q6b-q2b
+	if !(100/float64(incA) > 120/float64(incB)) {
+		t.Fatalf("fixture gains do not disagree with absolute losses: %d %d", incA, incB)
 	}
-	bQ2s, _ := core.DTypeQ2_K.ExactBytes(small.Elements)
-	bQ4h, _ := core.DTypeQ4_K_T.ExactBytes(huge.Elements)
+	// Absolute-loss ranking chooses b and exhausts the budget. Gain ranking
+	// chooses a, then c; one 2-opt swap cannot reverse that pair of choices.
 	res, err := Solve(Request{
-		Bank: bank, Anchors: set,
-		Candidates:  []core.DType{core.DTypeQ6_K, core.DTypeQ4_K_T, core.DTypeQ2_K},
-		BudgetBytes: bQ4h + bQ2s + 256,
+		Bank: bank, Anchors: &anchor.Set{}, Cache: cache,
+		Candidates:  []core.DType{core.DTypeQ2_K, core.DTypeQ3_K, core.DTypeQ4_K_T, core.DTypeQ6_K},
+		BudgetBytes: q2a + q6b + q2c,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotS, gotH := targetOf(t, res, small.Name), targetOf(t, res, huge.Name)
-	if gotH == core.DTypeQ2_K {
-		t.Fatalf("starved large tensor at Q2_K; small=%v huge=%v", gotS, gotH)
+	if got := targetOf(t, res, a.Name); got != core.DTypeQ4_K_T {
+		t.Fatalf("higher-gain upgrade = %s, want Q4_K", got)
+	}
+	if got := targetOf(t, res, b.Name); got != core.DTypeQ2_K {
+		t.Fatalf("lower-gain upgrade = %s, want Q2_K", got)
+	}
+	if got := targetOf(t, res, c.Name); got != core.DTypeQ3_K {
+		t.Fatalf("remaining-budget upgrade = %s, want Q3_K", got)
+	}
+	budget := q2a + q6b + q2c
+	if res.Manifest.TotalBytes > budget || res.Profile.EstimatedBytes > budget {
+		t.Fatalf("budget exceeded after allocation: manifest=%d profile=%d budget=%d",
+			res.Manifest.TotalBytes, res.Profile.EstimatedBytes, budget)
 	}
 }
 
@@ -308,9 +328,16 @@ func TestSolve2OptMovesBitsToFFNDown(t *testing.T) {
 	}
 }
 
-func TestIngestKLDHistoryWritesMeasuredCache(t *testing.T) {
+func TestIngestKLDHistoryDoesNotReplaceAbsoluteLoss(t *testing.T) {
 	c := NewCache("m", "sha")
 	at := time.Date(2026, 8, 18, 0, 0, 0, 0, time.UTC)
+	prov := core.Provenance{Tool: "absolute-eval", RunID: "absolute", MeasuredAt: at}
+	if err := c.Put(CandidateLoss{
+		TensorName: "blk.0.attn_v.weight", Target: core.DTypeQ4_K_T, Loss: 0.123,
+		Evidence: EvidenceMeasured, Confidence: 1, Prov: &prov,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	groups := []core.MoveGroup{{
 		ID: "g1",
 		Moves: []core.Move{
@@ -332,28 +359,15 @@ func TestIngestKLDHistoryWritesMeasuredCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 2 {
-		t.Fatalf("ingested %d, want 2", n)
+	if n != 0 {
+		t.Fatalf("relative search history wrote %d absolute losses", n)
 	}
 	cl, ok := c.Get("blk.0.attn_v.weight", core.DTypeQ4_K_T)
-	if !ok {
-		t.Fatal("missing attn_v entry")
+	if !ok || cl.Loss != 0.123 || cl.Prov == nil || cl.Prov.Tool != "absolute-eval" {
+		t.Fatalf("accepted promotion replaced absolute entry: %+v ok=%v", cl, ok)
 	}
-	if cl.Evidence != EvidenceMeasured || cl.Prov == nil || cl.Prov.Tool != "kld-search" {
-		t.Fatalf("provenance: %+v", cl)
-	}
-	if cl.Confidence < 0.6 || cl.Confidence > 0.8 {
-		t.Fatalf("confidence %v, want 0.6–0.8", cl.Confidence)
-	}
-	// Per-weight contract: (1.0-0.4)/2 shared over 2 moves = 0.3 per tensor
-	// total, stored divided by the tensor's element count so EnumerateOptions
-	// can multiply back by lossScale exactly once.
-	if diff := cl.Loss - 0.3/1000; diff > 1e-15 || diff < -1e-15 {
-		t.Fatalf("attributed loss %v, want %v (per-weight)", cl.Loss, 0.3/1000)
-	}
-	cl2, _ := c.Get("blk.0.ffn_down.weight", core.DTypeQ4_K_T)
-	if diff := cl2.Loss - 0.3/3000; diff > 1e-15 || diff < -1e-15 {
-		t.Fatalf("ffn_down loss %v, want %v (per-weight)", cl2.Loss, 0.3/3000)
+	if _, ok := c.Get("blk.0.ffn_down.weight", core.DTypeQ4_K_T); ok {
+		t.Fatal("relative promotion created an absolute candidate loss")
 	}
 	if _, err := IngestKLDHistory(c, nil, nil, nil, "run-1", at); err != nil {
 		t.Fatal(err)

@@ -250,7 +250,7 @@ func TestSolveCalibratedKeepsPolicyFloors(t *testing.T) {
 	for _, td := range bank.Tensors {
 		exact[td.Name] = synthRow(td, cands, 1)
 	}
-	set, err := anchor.Derive(bank, nil, anchor.PolicyForBPW(4.5))
+	set, err := anchor.Derive(bank, nil, anchor.LegacyPolicyForBPW(4.5))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +299,79 @@ func TestSolveCalibratedKeepsPolicyFloors(t *testing.T) {
 	}
 	if got := targetOf(t, res, "output.weight"); anchor.Rank(got) > anchor.Rank(core.DTypeQ6_K) {
 		t.Errorf("uncalibrated output = %s violates the policy floor", got)
+	}
+}
+
+func TestSolveSoftAutomaticFloorsAllowTightBudgets(t *testing.T) {
+	bank := &core.TensorBank{SourcePath: "/m.gguf", ModelID: "soft-floors", Tensors: []core.TensorDesc{
+		{Name: "output.weight", DType: core.DTypeF16, Shape: []uint64{256, 1024}, Length: 524288, Elements: 262144},
+		{Name: "blk.0.attn_q.weight", DType: core.DTypeF16, Shape: []uint64{256, 256}, Length: 131072, Elements: 65536},
+	}}
+	cands := []core.DType{core.DTypeQ8_0, core.DTypeQ6_K, core.DTypeQ4_K_T, core.DTypeQ3_K}
+	exact := map[string]map[core.DType]float64{}
+	for _, td := range bank.Tensors {
+		exact[td.Name] = synthRow(td, cands, 1)
+	}
+	set, err := anchor.Derive(bank, nil, anchor.PolicyForBPW(2.0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := set.Floor("output.weight"); ok {
+		t.Fatal("default output preference remained a hard floor")
+	}
+	sens := &Sensitivity{Roles: map[string]RoleSensitivity{
+		"output": {Role: "output", ProbeDType: core.DTypeQ3_K, KLD: 0.001, Elements: 262144},
+		"attn_q": {Role: "attn_q", ProbeDType: core.DTypeQ3_K, KLD: 1, Elements: 65536},
+	}}
+	q3o, _ := core.DTypeQ3_K.ExactBytes(bank.Tensors[0].Elements)
+	q3a, _ := core.DTypeQ3_K.ExactBytes(bank.Tensors[1].Elements)
+	budget := q3o + q3a
+	for _, calibrated := range []bool{false, true} {
+		req := Request{Bank: bank, Anchors: set, Candidates: cands, BudgetBytes: budget, ExactLoss: exact}
+		if calibrated {
+			req.Sensitivity = sens
+		}
+		res, err := Solve(req)
+		if err != nil {
+			t.Fatalf("calibrated=%v: soft floor made tight budget infeasible: %v", calibrated, err)
+		}
+		if res.Manifest.TotalBytes > budget || res.Profile.EstimatedBytes > budget {
+			t.Fatalf("calibrated=%v: total %d/%d exceeds %d", calibrated,
+				res.Manifest.TotalBytes, res.Profile.EstimatedBytes, budget)
+		}
+	}
+}
+
+func TestEnumerateCalibratedAppliesPriorsInKLDUnits(t *testing.T) {
+	td := core.TensorDesc{Name: "output.weight", DType: core.DTypeF16, Shape: []uint64{256, 8}, Length: 4096, Elements: 2048}
+	bank := &core.TensorBank{ModelID: "prior-kld", Tensors: []core.TensorDesc{td}}
+	cands := []core.DType{core.DTypeQ8_0, core.DTypeQ6_K, core.DTypeQ4_K_T, core.DTypeQ3_K}
+	row := synthRow(td, cands, 1)
+	sens := &Sensitivity{Roles: map[string]RoleSensitivity{
+		"output": {Role: "output", ProbeDType: core.DTypeQ3_K, KLD: 0.5, Elements: td.Elements},
+	}}
+	set := &anchor.Set{Priors: []anchor.Prior{
+		{Kind: core.AnchorEmbedding, Pattern: td.Name, DType: core.DTypeQ8_0, Weight: 2, PolicyFloor: true},
+		// Measured sensitivity replaces ordinary role heuristics; only the
+		// rare-token policy-floor prior is added to the KLD objective.
+		{Kind: core.AnchorAttention, Pattern: td.Name, DType: core.DTypeQ8_0, Weight: 100},
+	}}
+	est := NewFallbackEstimator(nil)
+	est.BindBank(bank)
+	opts, err := enumerateCalibrated(td, cands, set, est, sens, row, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := sensitivityPriorUnit(sens)
+	for _, o := range opts {
+		raw, ok := sens.Loss(td, o.Target, row)
+		if !ok {
+			t.Fatalf("no raw calibrated loss for %s", o.Target)
+		}
+		want := raw + set.PolicyFloorPriorLoss(td, o.Target)*unit*float64(td.Elements)
+		if math.Abs(o.Loss-want) > 1e-12+1e-9*want {
+			t.Errorf("%s loss = %g, want KLD-scaled prior %g", o.Target, o.Loss, want)
+		}
 	}
 }
 
@@ -663,8 +736,18 @@ func TestSolveCalibratedPricesSmallUnprobedRoles(t *testing.T) {
 		t.Errorf("PinUnprobed frontier = %+v %v, want Q8_0 only", pinned, err)
 	}
 	rt, err := enumerateCalibrated(router, cands, &anchor.Set{}, est, sens, exact[router.Name], true)
-	if err != nil || len(rt) != 1 || rt[0].Target != core.DTypeQ8_0 {
-		t.Errorf("router frontier = %+v %v, want pinned Q8_0", rt, err)
+	if err != nil || len(rt) < 2 {
+		t.Errorf("priceable router frontier = %+v %v, want competing rungs", rt, err)
+	}
+	unpriceable := *sens
+	unpriceable.Roles = make(map[string]RoleSensitivity, len(sens.Roles))
+	for key, role := range sens.Roles {
+		role.SumWSSE = 0
+		unpriceable.Roles[key] = role
+	}
+	rtPinned, err := enumerateCalibrated(router, cands, &anchor.Set{}, est, &unpriceable, exact[router.Name], true)
+	if err != nil || len(rtPinned) != 1 || rtPinned[0].Target != core.DTypeQ8_0 {
+		t.Errorf("unpriceable router frontier = %+v %v, want pinned Q8_0", rtPinned, err)
 	}
 	// A budget-constrained solve then trades the priced tensor like any
 	// other: with only Q2_K-level bytes for it, it is not forced to Q8_0.

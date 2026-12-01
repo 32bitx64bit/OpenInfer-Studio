@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"log"
 	"math"
 	"sort"
 	"strconv"
@@ -25,9 +26,13 @@ const ExpertUtilAlpha = 0.5
 // fused tensor's row order is per-expert row blocks, matching llama.cpp's
 // expert-stack layout. Direct hits (including .weight alternates) win
 // over synthesized entries. The input map is not mutated.
-func JoinExpertImatrix(imatrix map[string]ImatrixStats, bank *core.TensorBank) map[string]ImatrixStats {
+func JoinExpertImatrix(imatrix map[string]ImatrixStats, bank *core.TensorBank, warnings ...func(string, ...any)) map[string]ImatrixStats {
 	if bank == nil || len(imatrix) == 0 {
 		return imatrix
+	}
+	warnf := func(format string, args ...any) { log.Printf("profile: "+format, args...) }
+	if len(warnings) > 0 && warnings[0] != nil {
+		warnf = warnings[0]
 	}
 	out := make(map[string]ImatrixStats, len(imatrix)+4)
 	for k, v := range imatrix {
@@ -35,8 +40,9 @@ func JoinExpertImatrix(imatrix map[string]ImatrixStats, bank *core.TensorBank) m
 	}
 	// Index normalized bases of per-expert entries.
 	type expEntry struct {
-		st  ImatrixStats
-		idx int
+		name string
+		st   ImatrixStats
+		idx  int
 	}
 	byBase := map[string][]expEntry{}
 	for name, st := range imatrix {
@@ -44,61 +50,148 @@ func JoinExpertImatrix(imatrix map[string]ImatrixStats, bank *core.TensorBank) m
 		if !ok {
 			continue
 		}
-		byBase[base] = append(byBase[base], expEntry{st: st, idx: idx})
+		byBase[base] = append(byBase[base], expEntry{name: name, st: st, idx: idx})
 	}
-	if len(byBase) == 0 {
-		return out
-	}
+
+tensors:
 	for _, t := range bank.Tensors {
-		if !isFusedExpertStack(t.Name) {
+		if !isFusedExpertStack(t.Name) || len(t.Shape) != 3 {
 			continue
 		}
-		if _, ok := lookupImatrixDefault(out, t.Name); ok {
-			continue // direct hit wins
-		}
-		base := fusedBase(t.Name)
-		entries, ok := byBase[base]
-		if !ok || len(entries) == 0 {
+		width, n := t.Shape[0], t.Shape[2]
+		if width == 0 || n == 0 || width > maxImatrixFloats || n > uint64(maxImatrixFloats)/width {
+			warnf("fused imatrix %s: shape %v exceeds supported vector bounds", t.Name, t.Shape)
 			continue
 		}
+		validVector := func(st ImatrixStats) bool {
+			if len(st.Values) == 0 {
+				return true // aggregate-only direct entries remain useful
+			}
+			if uint64(len(st.Values)) != width*n {
+				return false
+			}
+			for _, v := range st.Values {
+				if v < 0 || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+					return false
+				}
+			}
+			return true
+		}
+		for {
+			st, ok := lookupImatrixDefault(out, t.Name)
+			if !ok {
+				break
+			}
+			if validVector(st) {
+				continue tensors // a valid direct hit wins
+			}
+			name := t.Name
+			if _, ok := out[name]; !ok {
+				name = strings.TrimSuffix(t.Name, ".weight")
+				if _, ok := out[name]; !ok {
+					name = t.Name + ".weight"
+				}
+			}
+			delete(out, name)
+			warnf("fused imatrix %s: rejected direct vector with %d values, want %d finite nonnegative values", name, len(st.Values), width*n)
+		}
+
+		entries := byBase[fusedBase(t.Name)]
 		sort.Slice(entries, func(i, j int) bool {
 			if entries[i].idx != entries[j].idx {
 				return entries[i].idx < entries[j].idx
 			}
-			return entries[i].st.Samples < entries[j].st.Samples
+			if entries[i].st.Samples != entries[j].st.Samples {
+				return entries[i].st.Samples < entries[j].st.Samples
+			}
+			return entries[i].name < entries[j].name
 		})
-		var maxSamples uint64
-		for _, e := range entries {
-			if e.st.Samples > maxSamples {
-				maxSamples = e.st.Samples
-			}
+		type observed struct {
+			idx     int
+			values  []float32
+			samples uint64
 		}
-		var joined []float32
-		var totalSamples uint64
+		seen := make(map[int]bool, len(entries))
+		observedEntries := make([]observed, 0, len(entries))
 		for _, e := range entries {
-			util := 1.0
-			if maxSamples > 0 {
-				util = math.Pow(float64(e.st.Samples)/float64(maxSamples), ExpertUtilAlpha)
-			}
-			mean := e.st.Mean
-			if mean <= 0 {
-				mean = 1
-			}
-			if len(e.st.Values) == 0 {
+			if e.idx < 0 || uint64(e.idx) >= n {
+				warnf("fused imatrix %s: rejected expert index %d outside [0,%d)", t.Name, e.idx, n)
 				continue
 			}
-			for _, v := range e.st.Values {
-				joined = append(joined, float32(float64(v)/mean*util))
+			if seen[e.idx] {
+				warnf("fused imatrix %s: rejected duplicate expert index %d", t.Name, e.idx)
+				continue
 			}
-			totalSamples += e.st.Samples
+			if uint64(len(e.st.Values)) != width {
+				warnf("fused imatrix %s: rejected expert %d vector with %d values, want %d", t.Name, e.idx, len(e.st.Values), width)
+				continue
+			}
+			var sum float64
+			valid := true
+			for _, v := range e.st.Values {
+				x := float64(v)
+				if x < 0 || math.IsNaN(x) || math.IsInf(x, 0) {
+					valid = false
+					break
+				}
+				sum += x
+			}
+			mean := sum / float64(width)
+			if !valid || !(mean > 0) || math.IsInf(mean, 0) {
+				warnf("fused imatrix %s: rejected expert %d with a non-finite or zero-mean vector", t.Name, e.idx)
+				continue
+			}
+			vals := make([]float32, width)
+			for i, v := range e.st.Values {
+				vals[i] = float32(float64(v) / mean)
+			}
+			seen[e.idx] = true
+			observedEntries = append(observedEntries, observed{idx: e.idx, values: vals, samples: e.st.Samples})
 		}
-		if len(joined) == 0 {
+		if len(observedEntries) == 0 {
+			warnf("fused imatrix %s: no usable expert vectors; using uniform importance", t.Name)
 			continue
 		}
-		st := aggregateImatrix(joined, nil, len(joined) <= maxImatrixVector)
-		if totalSamples > 0 {
-			st.Samples = totalSamples
+		var maxSamples, totalSamples uint64
+		for _, e := range observedEntries {
+			if e.samples > maxSamples {
+				maxSamples = e.samples
+			}
+			totalSamples += e.samples
 		}
+		joined := make([]float32, int(width*n))
+		mean := make([]float64, width)
+		filled := make([]bool, n)
+		for _, e := range observedEntries {
+			util := 1.0
+			if maxSamples > 0 {
+				util = math.Pow(float64(e.samples)/float64(maxSamples), ExpertUtilAlpha)
+			}
+			for c, v := range e.values {
+				x := float64(v) * util
+				joined[e.idx*int(width)+c] = float32(x)
+				mean[c] += x
+			}
+			filled[e.idx] = true
+		}
+		for c := range mean {
+			mean[c] /= float64(len(observedEntries))
+		}
+		var missing []int
+		for i := 0; i < int(n); i++ {
+			if filled[i] {
+				continue
+			}
+			missing = append(missing, i)
+			for c, v := range mean {
+				joined[i*int(width)+c] = float32(v)
+			}
+		}
+		if len(missing) > 0 {
+			warnf("fused imatrix %s: filled missing experts %v with the observed channel-wise mean", t.Name, missing)
+		}
+		st := aggregateImatrix(joined, nil, len(joined) <= maxImatrixVector)
+		st.Samples = totalSamples
 		out[t.Name] = st
 	}
 	return out
@@ -125,12 +218,14 @@ func stripExpertSegment(name string) (string, int, bool) {
 	segs := strings.Split(name, ".")
 	var out []string
 	idx := -1
+	found := false
 	for i := 0; i < len(segs); i++ {
 		s := segs[i]
 		if (s == "experts" || s == "expert") && i+1 < len(segs) {
 			if n, err := strconv.Atoi(segs[i+1]); err == nil {
-				if idx < 0 {
+				if !found {
 					idx = n
+					found = true
 				}
 				i++
 				continue
@@ -138,7 +233,7 @@ func stripExpertSegment(name string) (string, int, bool) {
 		}
 		out = append(out, s)
 	}
-	if idx < 0 {
+	if !found {
 		return "", 0, false
 	}
 	return strings.Join(out, "."), idx, true

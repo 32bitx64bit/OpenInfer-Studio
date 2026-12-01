@@ -26,6 +26,7 @@ func TestEmbedRowFloorRelaxesUntiedEmbedding(t *testing.T) {
 	r := f.planEffort("emb", "profiled", func(o *PlanOptions) {
 		o.BudgetBytes = 0
 		o.TargetBPW = 4.5
+		o.HardAnchorFloors = true
 	})
 	e := f.engine(r)
 	e.StageLimit = 2 // assemble, anchor

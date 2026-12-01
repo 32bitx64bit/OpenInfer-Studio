@@ -19,6 +19,7 @@ type Tool string
 const (
 	ToolLlamaQuantize Tool = "llama-quantize"
 	ToolPerplexity    Tool = "llama-perplexity"
+	ToolLlamaImatrix  Tool = "llama-imatrix"
 )
 
 // Invocation is a fully-resolved, argv-only command specification.
@@ -33,7 +34,7 @@ type Invocation struct {
 
 // Validate enforces the argv-only and absolute-path invariants.
 func (iv Invocation) Validate() error {
-	if iv.Tool != ToolLlamaQuantize && iv.Tool != ToolPerplexity {
+	if iv.Tool != ToolLlamaQuantize && iv.Tool != ToolPerplexity && iv.Tool != ToolLlamaImatrix {
 		return fmt.Errorf("orchestrate: unknown tool %q", iv.Tool)
 	}
 	if iv.Path == "" || !filepath.IsAbs(iv.Path) {

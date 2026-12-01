@@ -452,7 +452,7 @@ func TestCacheRoundTripStrictIdentity(t *testing.T) {
 		t.Fatal("sha mismatch accepted")
 	}
 	// Wrong version rejected.
-	bad := strings.Replace(string(snapshot), `"version": 1`, `"version": 2`, 1)
+	bad := strings.Replace(string(snapshot), `"version": 2`, `"version": 1`, 1)
 	if _, err := LoadCache(strings.NewReader(bad), "test-model", "sha-test"); err == nil {
 		t.Fatal("version mismatch accepted")
 	}
@@ -462,7 +462,7 @@ func TestCacheRoundTripStrictIdentity(t *testing.T) {
 		t.Fatal("missing provenance accepted")
 	}
 	// Unknown fields rejected (strict).
-	bad = strings.Replace(string(snapshot), `"version": 1`, `"version": 1, "extra": true`, 1)
+	bad = strings.Replace(string(snapshot), `"version": 2`, `"version": 2, "extra": true`, 1)
 	if _, err := LoadCache(strings.NewReader(bad), "test-model", "sha-test"); err == nil {
 		t.Fatal("unknown field accepted")
 	}
@@ -621,12 +621,12 @@ func TestBetterUpgradeTieBreak(t *testing.T) {
 		cand upgradeStep
 		want bool
 	}{
-		{"larger loss decrease wins", same(func(c *upgradeStep) { c.lossDec = 2.1 }), true},
-		{"smaller loss decrease loses", same(func(c *upgradeStep) { c.lossDec = 1.9 }), false},
-		{"larger loss decrease beats higher gain", same(func(c *upgradeStep) { c.lossDec = 3; c.gain = 0.5 }), true},
-		{"smaller loss decrease loses despite higher gain", same(func(c *upgradeStep) { c.lossDec = 1; c.gain = 9 }), false},
-		{"loss tie: higher gain wins", same(func(c *upgradeStep) { c.gain = 1.1 }), true},
-		{"loss tie: lower gain loses", same(func(c *upgradeStep) { c.gain = 0.9 }), false},
+		{"gain tie: larger loss decrease wins", same(func(c *upgradeStep) { c.lossDec = 2.1 }), true},
+		{"gain tie: smaller loss decrease loses", same(func(c *upgradeStep) { c.lossDec = 1.9 }), false},
+		{"higher gain beats larger loss decrease", same(func(c *upgradeStep) { c.lossDec = 1; c.gain = 9 }), true},
+		{"lower gain loses despite larger loss decrease", same(func(c *upgradeStep) { c.lossDec = 3; c.gain = 0.5 }), false},
+		{"higher gain wins", same(func(c *upgradeStep) { c.gain = 1.1 }), true},
+		{"lower gain loses", same(func(c *upgradeStep) { c.gain = 0.9 }), false},
 		{"loss tie: fewer bytes wins", same(func(c *upgradeStep) { c.bytesInc = 99 }), true},
 		{"loss tie: more bytes loses", same(func(c *upgradeStep) { c.bytesInc = 101 }), false},
 		{"byte tie: smaller name wins", same(func(c *upgradeStep) { c.name = "blk.-1" }), true},

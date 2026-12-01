@@ -36,10 +36,9 @@ import (
 // resumed run never remeasures a variant.
 
 const (
-	refineStateVersion = 1
-	// refineMinGain is the relative holdout improvement a re-solved profile
-	// must show to replace the current one (paired evaluation on identical
-	// tokens; smaller differences are not trusted).
+	refineStateVersion = 2
+	// refineMinGain is the legacy optional relative p95 improvement threshold;
+	// default selection accepts any strict eligible p95 improvement.
 	refineMinGain = 0.01
 	// refineLambdaMin / refineLambdaMax bound a role's in-context
 	// correction against probe noise.
@@ -60,31 +59,61 @@ type refineRound struct {
 	BaseProfile  string             `json:"baseProfile"`
 	BaseValue    float64            `json:"baseValue"`
 	BaseMeanKLD  float64            `json:"baseMeanKLD"`
+	BaseP95      float64            `json:"baseP95"`
 	Variants     []refineVariant    `json:"variants"`
 	Lambdas      map[string]float64 `json:"lambdas,omitempty"`
 	DefaultScale float64            `json:"defaultScale,omitempty"`
+	Trials       []refineTrial      `json:"trials,omitempty"`
 	Resolved     string             `json:"resolved,omitempty"`
 	ResolvedVal  float64            `json:"resolvedValue,omitempty"`
 	ResolvedKLD  float64            `json:"resolvedMeanKLD,omitempty"`
+	ResolvedP95  float64            `json:"resolvedP95,omitempty"`
 	Accepted     bool               `json:"accepted"`
+	Complete     bool               `json:"complete,omitempty"`
 	Note         string             `json:"note,omitempty"`
 }
 
-// refineMeasure is one holdout evaluation: the probe score the sensitivity
-// model is calibrated in, plus the plain mean KLD the acceptance also
-// guards.
+// refineMeasure keeps selection metrics separate from the sensitivity-model
+// score used to fit role corrections. Selection ranks p95, never Value/p99.
 type refineMeasure struct {
-	Value   float64 `json:"value"`
-	MeanKLD float64 `json:"meanKLD"`
+	Value          float64 `json:"value"`
+	MeanKLD        float64 `json:"meanKLD"`
+	P95KLD         float64 `json:"p95KLD"`
+	HasP95         bool    `json:"hasP95"`
+	Perplexity     float64 `json:"perplexity,omitempty"`
+	HasPPL         bool    `json:"hasPPL,omitempty"`
+	BaselinePPL    float64 `json:"baselinePPL,omitempty"`
+	HasBaselinePPL bool    `json:"hasBaselinePPL,omitempty"`
+	CVaRKLD        float64 `json:"cvarKLD,omitempty"`
+	HasCVaR        bool    `json:"hasCVaR,omitempty"`
+	MaxKLD         float64 `json:"maxKLD,omitempty"`
+	HasMax         bool    `json:"hasMax,omitempty"`
+	RMSDeltaP      float64 `json:"rmsDeltaP,omitempty"`
+	HasRMS         bool    `json:"hasRMS,omitempty"`
+	SameTop        float64 `json:"sameTop,omitempty"`
+	HasSameTop     bool    `json:"hasSameTop,omitempty"`
+}
+
+// refineTrial persists the exact scaled model and evaluation for resume.
+type refineTrial struct {
+	Multiplier   float64            `json:"multiplier"`
+	Lambdas      map[string]float64 `json:"lambdas"`
+	DefaultScale float64            `json:"defaultScale"`
+	ProfileID    string             `json:"profileID"`
+	Measure      refineMeasure      `json:"measure"`
+	Eligible     bool               `json:"eligible"`
+	Note         string             `json:"note,omitempty"`
 }
 
 type refineState struct {
-	Version   int                      `json:"version"`
-	Signature string                   `json:"signature"`
-	Measured  map[string]refineMeasure `json:"measured"`
-	Rounds    []refineRound            `json:"rounds,omitempty"`
-	Done      bool                     `json:"done"`
-	Final     string                   `json:"final,omitempty"`
+	Version        int                      `json:"version"`
+	Signature      string                   `json:"signature"`
+	Measured       map[string]refineMeasure `json:"measured"`
+	BaselinePPL    float64                  `json:"baselinePPL,omitempty"`
+	HasBaselinePPL bool                     `json:"hasBaselinePPL,omitempty"`
+	Rounds         []refineRound            `json:"rounds,omitempty"`
+	Done           bool                     `json:"done"`
+	Final          string                   `json:"final,omitempty"`
 }
 
 func (e *Engine) refinePath() string { return filepath.Join(e.workDir(), "refine.json") }
@@ -157,10 +186,18 @@ func (e *Engine) refineSignature(solved *solveArtifact, evalCfg orchestrate.Eval
 	if err != nil {
 		return "", err
 	}
+	corpusSHA, err := e.cachedFileSHA(evalCfg.CorpusPath)
+	if err != nil {
+		return "", fmt.Errorf("refine: hash tuning corpus: %w", err)
+	}
+	gatesJSON, err := json.Marshal(e.resolvedGates())
+	if err != nil {
+		return "", err
+	}
 	h := sha256.New()
-	fmt.Fprintf(h, "v%d\x00%s\x00%x\x00corpus=%s\x00ctx=%d\x00chunks=%d\x00ppl=%s\x00roles=%d\x00rounds=%d\x00tail=%v\x00",
-		refineStateVersion, solved.Profile.ID, sha256.Sum256(sensJSON), evalCfg.CorpusPath, evalCfg.CtxSize,
-		evalCfg.Chunks, pplSHA, e.effortProfile().RefineRoles, e.refineRounds(), e.tailProbeEnabled())
+	fmt.Fprintf(h, "v%d\x00%s\x00%x\x00corpus=%s\x00corpusSHA=%s\x00ctx=%d\x00chunks=%d\x00ppl=%s\x00roles=%d\x00rounds=%d\x00tail=%v\x00gates=%s\x00select=p95,mean,id\x00legacyGain=%v\x00trials=0.5,1,2\x00",
+		refineStateVersion, solved.Profile.ID, sha256.Sum256(sensJSON), evalCfg.CorpusPath, corpusSHA, evalCfg.CtxSize,
+		evalCfg.Chunks, pplSHA, e.effortProfile().RefineRoles, e.refineRounds(), e.tailProbeEnabled(), gatesJSON, e.Extra.LegacyRefineGain)
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
@@ -230,7 +267,7 @@ func (e *Engine) runRefine(ctx context.Context) error {
 	}
 	evalCfg, ok := e.refineEvalConfig()
 	if !ok {
-		e.printf("  refine: skipped (no search holdout distinct from the evaluation corpus)\n")
+		e.printf("  WARNING: refine: skipped (no verified disjoint search holdout)\n")
 		return nil
 	}
 	capsP, err := e.caps(ctx, orchestrate.ToolPerplexity)
@@ -269,10 +306,17 @@ func (e *Engine) runRefine(ctx context.Context) error {
 		return err
 	}
 	logits := e.refineLogitsPath()
-	if !e.recordedLogits(logits, evalCfg, capsP) {
+	if !e.recordedLogits(logits, evalCfg, capsP) || (e.refineNeedsPPL() && !st.HasBaselinePPL) {
 		e.obsProgress(core.StageSearch, 0, "refine: baseline logits")
-		if _, _, err := e.captureBaselineLogits(ctx, evalCfg, capsP, logits, "refine baseline eval"); err != nil {
+		m, _, err := e.captureBaselineLogits(ctx, evalCfg, capsP, logits, "refine baseline eval")
+		if err != nil {
 			return err
+		}
+		if m.HasPPL {
+			st.BaselinePPL, st.HasBaselinePPL = m.Perplexity, true
+			if err := save(); err != nil {
+				return err
+			}
 		}
 	}
 	measure := func(p *core.Profile, artifact string) (refineMeasure, error) {
@@ -294,7 +338,16 @@ func (e *Engine) runRefine(ctx context.Context) error {
 		if !m.HasMeanKLD {
 			return refineMeasure{}, fmt.Errorf("refine eval of %s produced no KLD", p.ID)
 		}
-		rm := refineMeasure{Value: e.probeValue(m), MeanKLD: m.MeanKLD}
+		rm := refineMeasure{
+			Value: e.probeValue(m), MeanKLD: m.MeanKLD,
+			P95KLD: m.P95KLD, HasP95: m.HasP95,
+			Perplexity: m.Perplexity, HasPPL: m.HasPPL,
+			BaselinePPL: st.BaselinePPL, HasBaselinePPL: st.HasBaselinePPL,
+			CVaRKLD: m.CVaRKLD, HasCVaR: m.HasCVaR,
+			MaxKLD: m.MaxKLD, HasMax: m.HasMax,
+			RMSDeltaP: m.RMSDeltaP, HasRMS: m.HasRMS,
+			SameTop: m.SameTop, HasSameTop: m.HasSameTop,
+		}
 		st.Measured[p.ID] = rm
 		return rm, save()
 	}
@@ -310,21 +363,39 @@ func (e *Engine) runRefine(ctx context.Context) error {
 	// that stopped the search ends it.
 	if n := len(st.Rounds); n > 0 {
 		last := st.Rounds[n-1]
-		if !last.Accepted {
-			st.Final, st.Done = last.BaseProfile, true
-			if err := save(); err != nil {
+		if !last.Complete && len(last.Trials) > 0 {
+			// Measurements are checkpointed; rebuild this deterministic round
+			// from its incumbent instead of mistaking a partial trial list for
+			// a completed rejection.
+			st.Rounds = st.Rounds[:n-1]
+			n--
+			if n == 0 {
+				last = refineRound{}
+			} else {
+				last = st.Rounds[n-1]
+			}
+		}
+		if n > 0 {
+			if !last.Accepted {
+				st.Final, st.Done = last.BaseProfile, true
+				if err := save(); err != nil {
+					return err
+				}
+				return e.finishRefine(ctx, st)
+			}
+			lambdas, def, err := last.winningModel()
+			if err != nil {
 				return err
 			}
-			return e.finishRefine(ctx, st)
+			p, err := e.refineSolve(bank, set, sens.Scaled(lambdas, def), table, cands)
+			if err != nil {
+				return err
+			}
+			if p.ID != last.Resolved {
+				return fmt.Errorf("refine: re-solve of round %d gave %s, recorded %s", n, p.ID, last.Resolved)
+			}
+			base, baseArtifact = p, ""
 		}
-		p, err := e.refineSolve(bank, set, sens.Scaled(last.Lambdas, last.DefaultScale), table, cands)
-		if err != nil {
-			return err
-		}
-		if p.ID != last.Resolved {
-			return fmt.Errorf("refine: re-solve of round %d gave %s, recorded %s", n, p.ID, last.Resolved)
-		}
-		base, baseArtifact = p, ""
 	}
 	for round := len(st.Rounds); round < e.refineRounds(); round++ {
 		rr := refineRound{BaseProfile: base.ID}
@@ -333,7 +404,11 @@ func (e *Engine) runRefine(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		rr.BaseValue, rr.BaseMeanKLD = bm.Value, bm.MeanKLD
+		rr.BaseValue, rr.BaseMeanKLD, rr.BaseP95 = bm.Value, bm.MeanKLD, bm.P95KLD
+		if !bm.HasP95 {
+			e.printf("  WARNING: refine: tuning evaluation produced no p95 KLD; skipping profile selection\n")
+			return nil
+		}
 
 		roles := refineRoles(base, bank, sens, e.effortProfile().RefineRoles)
 		lambdas := map[string]float64{}
@@ -363,6 +438,7 @@ func (e *Engine) runRefine(ctx context.Context) error {
 		}
 		if len(lambdas) == 0 {
 			rr.Note = "no role produced a usable in-context measurement"
+			rr.Complete = true
 			st.Rounds = append(st.Rounds, rr)
 			break
 		}
@@ -377,32 +453,71 @@ func (e *Engine) runRefine(ctx context.Context) error {
 		rr.Lambdas, rr.DefaultScale = lambdas, def
 		e.printRefineLambdas(round+1, lambdas, def)
 
-		next, err := e.refineSolve(bank, set, sens.Scaled(lambdas, def), table, cands)
-		if err != nil {
-			return err
-		}
-		rr.Resolved = next.ID
-		if next.ID == base.ID {
-			rr.Note = "re-solve reproduced the current profile"
+		var nextBase *core.Profile
+		seen := map[string]bool{}
+		for _, multiplier := range []float64{0.5, 1, 2} {
+			trialLambdas, trialDef := scaleRefineCorrections(lambdas, def, multiplier)
+			next, err := e.refineSolve(bank, set, sens.Scaled(trialLambdas, trialDef), table, cands)
+			if err != nil {
+				return err
+			}
+			manifest, err := e.manifestFor(next)
+			if err != nil {
+				return err
+			}
+			if manifest.TotalBytes > e.Run.Config.BudgetBytes {
+				return fmt.Errorf("refine: trial %.1f profile %s is %d bytes, over budget %d", multiplier, next.ID, manifest.TotalBytes, e.Run.Config.BudgetBytes)
+			}
+			tr := refineTrial{Multiplier: multiplier, Lambdas: trialLambdas, DefaultScale: trialDef, ProfileID: next.ID}
+			if !seen[next.ID] {
+				seen[next.ID] = true
+				tr.Measure, err = measure(next, "")
+				if err != nil {
+					return err
+				}
+			} else {
+				tr.Measure = st.Measured[next.ID]
+			}
+			tr.Eligible, tr.Note = e.refineEligible(tr.Measure, bm)
+			rr.Trials = append(rr.Trials, tr)
 			st.Rounds = append(st.Rounds, rr)
+			if err := save(); err != nil {
+				return err
+			}
+			st.Rounds = st.Rounds[:len(st.Rounds)-1]
+		}
+		winner := selectRefineTrial(rr.Trials)
+		if winner < 0 {
+			rr.Note = "no eligible trial improved p95 without a mean regression"
+			rr.Complete = true
+			st.Rounds = append(st.Rounds, rr)
+			if err := save(); err != nil {
+				return err
+			}
 			break
 		}
-		nm, err := measure(next, "")
-		if err != nil {
-			return err
-		}
-		rr.ResolvedVal, rr.ResolvedKLD = nm.Value, nm.MeanKLD
-		rr.Accepted = nm.Value < bm.Value*(1-refineMinGain) && nm.MeanKLD <= bm.MeanKLD
-		e.printf("  refine round %d: %s value %.5f (mean KLD %.5f) vs %s %.5f (%.5f): %s\n",
-			round+1, next.ID, nm.Value, nm.MeanKLD, base.ID, bm.Value, bm.MeanKLD, acceptWord(rr.Accepted))
+		tr := rr.Trials[winner]
+		rr.Lambdas, rr.DefaultScale = tr.Lambdas, tr.DefaultScale
+		rr.Resolved = tr.ProfileID
+		rr.ResolvedVal, rr.ResolvedKLD, rr.ResolvedP95 = tr.Measure.Value, tr.Measure.MeanKLD, tr.Measure.P95KLD
+		rr.Accepted = true
+		rr.Complete = true
+		e.printf("  refine round %d: %s p95 %.5f (mean KLD %.5f) vs %s p95 %.5f (%.5f): accepted (trial %.1fx)\n",
+			round+1, tr.ProfileID, tr.Measure.P95KLD, tr.Measure.MeanKLD, base.ID, bm.P95KLD, bm.MeanKLD, tr.Multiplier)
 		st.Rounds = append(st.Rounds, rr)
 		if err := save(); err != nil {
 			return err
 		}
-		if !rr.Accepted {
-			break
+		// Re-solving the recorded winner is deterministic and avoids retaining
+		// a second pointer solely for logging; measure cache holds its metrics.
+		nextBase, err = e.refineSolve(bank, set, sens.Scaled(tr.Lambdas, tr.DefaultScale), table, cands)
+		if err != nil {
+			return err
 		}
-		base, baseArtifact = next, ""
+		if nextBase.ID != tr.ProfileID {
+			return fmt.Errorf("refine: winning trial re-solve gave %s, recorded %s", nextBase.ID, tr.ProfileID)
+		}
+		base, baseArtifact = nextBase, ""
 	}
 	st.Final = base.ID
 	st.Done = true
@@ -412,11 +527,124 @@ func (e *Engine) runRefine(ctx context.Context) error {
 	return e.finishRefine(ctx, st)
 }
 
-func acceptWord(ok bool) string {
-	if ok {
-		return "accepted"
+func scaleRefineCorrections(lambdas map[string]float64, def, multiplier float64) (map[string]float64, float64) {
+	if !(def > 0) || math.IsNaN(def) || math.IsInf(def, 0) {
+		def = 1
 	}
-	return "rejected"
+	out := make(map[string]float64, len(lambdas))
+	for role, lambda := range lambdas {
+		ratio := lambda / def
+		if ratio > 0 && !math.IsNaN(ratio) && !math.IsInf(ratio, 0) {
+			lambda = def * math.Pow(ratio, multiplier)
+		}
+		out[role] = math.Min(refineLambdaMax, math.Max(refineLambdaMin, lambda))
+	}
+	return out, def
+}
+
+func (rr refineRound) winningModel() (map[string]float64, float64, error) {
+	for _, tr := range rr.Trials {
+		if tr.ProfileID == rr.Resolved {
+			return tr.Lambdas, tr.DefaultScale, nil
+		}
+	}
+	// Manually imported v2 states may carry only the winning model.
+	if rr.Lambdas != nil {
+		return rr.Lambdas, rr.DefaultScale, nil
+	}
+	return nil, 0, fmt.Errorf("refine: accepted round has no winning trial for %s", rr.Resolved)
+}
+
+func (e *Engine) refineNeedsPPL() bool {
+	for _, g := range e.resolvedGates() {
+		if g.Metric == core.MetricPerplexity {
+			return true
+		}
+	}
+	return false
+}
+
+// refineEligible applies the search-corpus gates before selection, then the
+// p95 improvement objective and non-regressing mean guard.
+func (e *Engine) refineEligible(m, base refineMeasure) (bool, string) {
+	if !m.HasP95 || !(m.P95KLD >= 0) || math.IsNaN(m.P95KLD) || math.IsInf(m.P95KLD, 0) {
+		return false, "p95 KLD unavailable"
+	}
+	if math.IsNaN(m.MeanKLD) || math.IsInf(m.MeanKLD, 0) || m.MeanKLD > base.MeanKLD {
+		return false, "mean KLD regressed"
+	}
+	threshold := base.P95KLD
+	if e.Extra.LegacyRefineGain {
+		threshold *= 1 - refineMinGain
+	}
+	if !(m.P95KLD < threshold) {
+		return false, "p95 KLD did not improve"
+	}
+	for _, g := range e.resolvedGates() {
+		if g.Metric == core.MetricWorstDomainKLD {
+			continue // no equivalent disjoint search-domain measurement exists
+		}
+		meas := core.Measurement{Metric: g.Metric}
+		switch g.Metric {
+		case core.MetricKLD:
+			meas.Value, meas.Delta = m.MeanKLD, m.MeanKLD
+		case core.MetricP95KLD:
+			meas.Value, meas.Delta = m.P95KLD, m.P95KLD
+		case core.MetricPerplexity:
+			if !m.HasPPL || !m.HasBaselinePPL {
+				return false, "perplexity gate measurement unavailable"
+			}
+			meas.Value, meas.Baseline = m.Perplexity, m.BaselinePPL
+			meas.Delta = m.Perplexity - m.BaselinePPL
+		case core.MetricCVaRKLD:
+			if !m.HasCVaR {
+				return false, "CVaR gate measurement unavailable"
+			}
+			meas.Value, meas.Delta = m.CVaRKLD, m.CVaRKLD
+		case core.MetricMaxKLD:
+			if !m.HasMax {
+				return false, "max-KLD gate measurement unavailable"
+			}
+			meas.Value, meas.Delta = m.MaxKLD, m.MaxKLD
+		case core.MetricRMSDeltaP:
+			if !m.HasRMS {
+				return false, "RMS gate measurement unavailable"
+			}
+			meas.Value, meas.Delta = m.RMSDeltaP, m.RMSDeltaP
+		case core.MetricTop1Disagreement:
+			if !m.HasSameTop {
+				return false, "top-1 gate measurement unavailable"
+			}
+			meas.Value, meas.Delta = 1-m.SameTop, 1-m.SameTop
+		default:
+			return false, fmt.Sprintf("unsupported search gate %s", g.Metric)
+		}
+		if !g.Passes(meas) {
+			return false, fmt.Sprintf("search gate %s failed", g.Metric)
+		}
+	}
+	return true, ""
+}
+
+// selectRefineTrial ranks eligible candidates by p95, mean, then profile ID.
+func selectRefineTrial(trials []refineTrial) int {
+	winner := -1
+	for i, tr := range trials {
+		if !tr.Eligible {
+			continue
+		}
+		if winner < 0 {
+			winner = i
+			continue
+		}
+		best := trials[winner]
+		if tr.Measure.P95KLD < best.Measure.P95KLD ||
+			(tr.Measure.P95KLD == best.Measure.P95KLD && tr.Measure.MeanKLD < best.Measure.MeanKLD) ||
+			(tr.Measure.P95KLD == best.Measure.P95KLD && tr.Measure.MeanKLD == best.Measure.MeanKLD && tr.ProfileID < best.ProfileID) {
+			winner = i
+		}
+	}
+	return winner
 }
 
 // finishRefine installs the refined profile (when one was accepted and is
@@ -510,7 +738,11 @@ func (e *Engine) refineFinalProfile(st *refineState) (*core.Profile, error) {
 		if !rr.Accepted || rr.Resolved != st.Final {
 			continue
 		}
-		p, err := e.refineSolve(bank, set, solved.Sensitivity.Scaled(rr.Lambdas, rr.DefaultScale), table, cands)
+		lambdas, def, err := rr.winningModel()
+		if err != nil {
+			return nil, err
+		}
+		p, err := e.refineSolve(bank, set, solved.Sensitivity.Scaled(lambdas, def), table, cands)
 		if err != nil {
 			return nil, err
 		}

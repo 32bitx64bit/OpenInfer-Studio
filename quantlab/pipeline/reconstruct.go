@@ -137,7 +137,7 @@ func (e *Engine) loadSolverImatrix(bank *core.TensorBank) (map[string]profile.Im
 	if err != nil {
 		return nil, err
 	}
-	joined := profile.JoinExpertImatrix(stats, bank)
+	joined := profile.JoinExpertImatrix(stats, bank, e.printf)
 	e.applySolverFTI(joined)
 	return joined, nil
 }

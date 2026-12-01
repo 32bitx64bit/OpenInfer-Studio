@@ -345,6 +345,9 @@ func loadImatrixDat(r io.Reader) (map[string]ImatrixStats, error) {
 		if err := binary.Read(r, binary.LittleEndian, &nval); err != nil {
 			return nil, fmt.Errorf("profile: imatrix dat entry %d nval: %w", i, err)
 		}
+		if ncall <= 0 {
+			return nil, fmt.Errorf("profile: imatrix dat entry %d ncall %d must be positive", i, ncall)
+		}
 		if nval < 0 || nval > maxImatrixFloats {
 			return nil, fmt.Errorf("profile: imatrix dat entry %d nval %d out of bounds", i, nval)
 		}
@@ -355,10 +358,8 @@ func loadImatrixDat(r io.Reader) (map[string]ImatrixStats, error) {
 		if err := binary.Read(r, binary.LittleEndian, vals); err != nil {
 			return nil, fmt.Errorf("profile: imatrix dat entry %d values: %w", i, err)
 		}
-		st := aggregateImatrix(vals, nil, len(vals) <= maxImatrixVector)
-		if ncall > 0 {
-			st.Samples = uint64(ncall)
-		}
+		st := aggregateImatrix(vals, []float32{float32(ncall)}, len(vals) <= maxImatrixVector)
+		st.Samples = uint64(ncall)
 		out[name] = st
 	}
 	if len(out) == 0 {

@@ -231,16 +231,23 @@ type EvalMetrics struct {
 	// HasCVaR is false unless a sample list was parsed; p95 is never used as a stand-in.
 	CVaRKLD float64 `json:"cvarKLD,omitempty"`
 	HasCVaR bool    `json:"hasCVaR"`
+	// EvaluatedTokens is the evaluator-reported number of scored tokens. It is
+	// never inferred from chunk/context settings or corpus size.
+	EvaluatedTokens    uint64 `json:"evaluatedTokens,omitempty"`
+	HasEvaluatedTokens bool   `json:"hasEvaluatedTokens,omitempty"`
 }
 
 var (
 	pplCurrentRe = regexp.MustCompile(`(?i)Final estimate:\s*PPL\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*\+/-\s*([0-9]+(?:\.[0-9]+)?)`)
 	pplLegacyRe  = regexp.MustCompile(`(?i)(?:perplexity|ppl)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)`)
-	kldMeanRe    = regexp.MustCompile(`(?i)\bmean\s+KLD\s*[:=]\s*([0-9.eE+-]+)`)
-	kldP95Re     = regexp.MustCompile(`(?i)(?:\bp95\s+KLD|\b95(?:\.0+)?%\s+KLD)\s*[:=]\s*([0-9.eE+-]+)`)
-	kldP99Re     = regexp.MustCompile(`(?i)(?:\bp99\s+KLD|\b99(?:\.0+)?%\s+KLD)\s*[:=]\s*([0-9.eE+-]+)`)
-	kldMaxRe     = regexp.MustCompile(`(?i)\bmax(?:imum)?\s+KLD\s*[:=]\s*([0-9.eE+-]+)`)
-	rmsDeltaPRe  = regexp.MustCompile(`(?i)rms\s*(?:delta|Δ)\s*p\s*[:=]\s*([0-9.eE+-]+)`)
+	// Only explicit evaluated-token summaries count. Generic tokenization and
+	// chunk-configuration lines do not prove how many tokens were scored.
+	evaluatedTokensRe = regexp.MustCompile(`(?im)^\s*(?:evaluated[ _]tokens|tokens[ _]evaluated)\s*[:=]\s*([0-9]+)\s*(?:tokens)?\s*$`)
+	kldMeanRe         = regexp.MustCompile(`(?i)\bmean\s+KLD\s*[:=]\s*([0-9.eE+-]+)`)
+	kldP95Re          = regexp.MustCompile(`(?i)(?:\bp95\s+KLD|\b95(?:\.0+)?%\s+KLD)\s*[:=]\s*([0-9.eE+-]+)`)
+	kldP99Re          = regexp.MustCompile(`(?i)(?:\bp99\s+KLD|\b99(?:\.0+)?%\s+KLD)\s*[:=]\s*([0-9.eE+-]+)`)
+	kldMaxRe          = regexp.MustCompile(`(?i)\bmax(?:imum)?\s+KLD\s*[:=]\s*([0-9.eE+-]+)`)
+	rmsDeltaPRe       = regexp.MustCompile(`(?i)rms\s*(?:delta|Δ)\s*p\s*[:=]\s*([0-9.eE+-]+)`)
 	// Corpus-wide "Same top p: 97.54%" / "Same top: 97.54%" (optional ±).
 	// Does not match "Same top p1" / "Same top p32" (see sameTopPrefixRe).
 	sameTopRe = regexp.MustCompile(`(?i)same\s*top(?:\s*p)?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:(?:\+/-|±)\s*[0-9.]+)?\s*%`)
@@ -279,6 +286,11 @@ func ParseEvalMetrics(output string) (EvalMetrics, error) {
 	} else if s := pplLegacyRe.FindStringSubmatch(output); s != nil {
 		if v, ok := parseFloat(s[1]); ok {
 			m.Perplexity, m.HasPPL = v, true
+		}
+	}
+	if s := evaluatedTokensRe.FindStringSubmatch(output); s != nil {
+		if v, err := strconv.ParseUint(s[1], 10, 64); err == nil {
+			m.EvaluatedTokens, m.HasEvaluatedTokens = v, true
 		}
 	}
 	if s := kldMeanRe.FindStringSubmatch(output); s != nil {

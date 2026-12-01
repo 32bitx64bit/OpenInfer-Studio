@@ -15,14 +15,12 @@ import (
 // Every quantizable tensor whose role was probed gets losses in KLD units
 // from Sensitivity.Loss (measured role KLD, split across the role's tensors
 // and shaped per tensor by its exact-table rung ratios). Roles too small to
-// probe are pinned to their highest-fidelity legal rung. Soft priors are not
-// applied and gate/up coupling is off: both encode guesses about relative
-// sensitivity that the probes replace with measurement.
+// probe are priced from their family when possible, otherwise pinned to their
+// highest-fidelity legal rung. Automatic floor priors are scaled into KLD
+// units; measured roles replace ordinary heuristics. Gate/up coupling is off.
 //
-// Policy hard floors (output head, token embeddings, MoE routers) and
-// explicit/calibration anchors are always enforced, including on probed
-// roles: a short probe cannot see the rare-token and tail-logit damage that
-// those floors exist to prevent, so it must not be able to harvest them.
+// Explicit/calibration anchors, and automatic floors under the legacy hard
+// policy, are always enforced. Default automatic preferences are soft priors.
 //
 // Allocation is an exact Lagrangian sweep over each tensor's lower convex
 // frontier: hull edges are applied in descending loss-decrease-per-byte
@@ -111,6 +109,7 @@ func enumerateCalibrated(t core.TensorDesc, cands []core.DType, set *anchor.Set,
 		return nil, fmt.Errorf("profile: tensor %q: no legal quant option (floor %q, candidates %v)",
 			t.Name, floor, cands)
 	}
+	priorUnit := sensitivityPriorUnit(sens)
 	if sens.Calibrated(t.Name) {
 		opts := make([]ScoredOption, 0, len(legal))
 		for _, o := range legal {
@@ -122,6 +121,7 @@ func enumerateCalibrated(t core.TensorDesc, cands []core.DType, set *anchor.Set,
 			opts = append(opts, ScoredOption{TensorOption: o, Loss: loss, Evidence: EvidenceMeasured, Confidence: 1})
 		}
 		if len(opts) > 0 {
+			applyCalibratedPriors(opts, t, set, priorUnit)
 			return ParetoPrune(opts), nil
 		}
 		// Degenerate row. A tensor whose reference error is zero (all-zero
@@ -133,13 +133,14 @@ func enumerateCalibrated(t core.TensorDesc, cands []core.DType, set *anchor.Set,
 			for _, o := range legal {
 				opts = append(opts, ScoredOption{TensorOption: o, Evidence: EvidenceMeasured, Confidence: 1})
 			}
+			applyCalibratedPriors(opts, t, set, priorUnit)
 			return ParetoPrune(opts), nil
 		}
 	}
 	// Unprobed but priceable: losses from the family's most sensitive
-	// measured KLD-per-wSSE rate. Routers stay pinned: they are tiny, and a
-	// misrouted token costs far more than its wSSE says.
-	if pricePins && !sens.Calibrated(t.Name) && !isRouter(t.Name) && finiteRow(row) {
+	// measured KLD-per-wSSE rate. Routers may compete on that evidence too;
+	// without a usable rate they remain pinned below.
+	if pricePins && !sens.Calibrated(t.Name) && finiteRow(row) {
 		if rate, ok := sens.PinnedRate(t.Name); ok {
 			opts := make([]ScoredOption, 0, len(legal))
 			for _, o := range legal {
@@ -151,6 +152,7 @@ func enumerateCalibrated(t core.TensorDesc, cands []core.DType, set *anchor.Set,
 				opts = append(opts, ScoredOption{TensorOption: o, Loss: rate * w, Evidence: EvidenceHeuristic, Confidence: 1})
 			}
 			if len(opts) > 0 {
+				applyCalibratedPriors(opts, t, set, priorUnit)
 				return ParetoPrune(opts), nil
 			}
 		}
@@ -187,6 +189,49 @@ func finiteRow(row map[core.DType]float64) bool {
 		}
 	}
 	return true
+}
+
+// sensitivityPriorUnit converts anchor.Set's normalized rank-distance prior
+// into a deterministic model-level KLD-per-element reference. Sorted role
+// keys keep floating-point accumulation independent of map iteration.
+func sensitivityPriorUnit(sens *Sensitivity) float64 {
+	if sens == nil {
+		return 0
+	}
+	keys := make([]string, 0, len(sens.Roles))
+	for key := range sens.Roles {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var kld float64
+	var elements uint64
+	for _, key := range keys {
+		r := sens.Roles[key]
+		if !positiveFinite(r.KLD) || r.Elements == 0 {
+			continue
+		}
+		kld += r.KLD
+		elements += r.Elements
+	}
+	if elements == 0 || !positiveFinite(kld) {
+		return 0
+	}
+	unit := kld / float64(elements)
+	if !positiveFinite(unit) {
+		return 0
+	}
+	return unit
+}
+
+func applyCalibratedPriors(opts []ScoredOption, t core.TensorDesc, set *anchor.Set, unit float64) {
+	if set == nil || unit <= 0 {
+		return
+	}
+	for i := range opts {
+		penalty := set.PolicyFloorPriorLoss(t, opts[i].Target) * unit * lossScale(t.Elements)
+		opts[i].Loss += penalty
+		opts[i].PriorLoss = opts[i].Loss
+	}
 }
 
 // hullEdge is one step along a tensor's lower convex frontier.

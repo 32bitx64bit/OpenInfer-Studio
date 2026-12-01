@@ -1,9 +1,12 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -317,6 +320,157 @@ func TestPlanDepthProbesSplitsFamilies(t *testing.T) {
 	}
 	if kc["depth-0-0"] != 2 || len(kc) != 3 {
 		t.Errorf("combined probes = %v", kc)
+	}
+}
+
+func newDepthFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t, 230000)
+	var tensors []gtensor
+	for layer := 0; layer < 8; layer++ {
+		tensors = append(tensors, gtensor{
+			name: fmt.Sprintf("blk.%d.attn_q.weight", layer), dt: core.DTypeF16, shape: []uint64{256, 256},
+		})
+	}
+	if err := writeGGUF(f.src, tensors); err != nil {
+		t.Fatal(err)
+	}
+	finiteF16Payloads(t, f.src)
+	return f
+}
+
+func runDepthFixture(t *testing.T, f *fixture, runID string, out *bytes.Buffer) error {
+	t.Helper()
+	r := f.planEffort(runID, "profiled", nil)
+	e := f.engine(r)
+	e.Extra.NoDepthSplit = true
+	e.Extra.NoTwoRung = true
+	e.StageLimit = 3
+	if out != nil {
+		e.Out = out
+	}
+	return e.Resume(context.Background())
+}
+
+func TestDepthProbesRetryLowSignalWithLongerCorpus(t *testing.T) {
+	f := newDepthFixture(t)
+	f.runner.kldForEval = func(path string, chunks int) (float64, bool) {
+		if chunks == 2 {
+			return 0.01, true // initial background and every initial bucket
+		}
+		if strings.Contains(path, "background-depth-retry") {
+			return 0.02, true
+		}
+		return 0.12, true
+	}
+	if err := runDepthFixture(t, f, "depth-retry", nil); err != nil {
+		t.Fatal(err)
+	}
+	store := state.Store{Dir: f.stateDir}
+	done, err := store.Load("depth-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(done.Config.WorkDir, "sensitivity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st sensitivityState
+	if err := json.Unmarshal(data, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.DepthVersion != depthStateVersion || len(st.Buckets) != 6 {
+		t.Fatalf("depth state version/buckets = %d/%d", st.DepthVersion, len(st.Buckets))
+	}
+	for key, rec := range st.Buckets {
+		if !rec.Retried || rec.Chunks != 8 || rec.Background != 0.02 || rec.KLD != 0.12 || rec.Error != "" {
+			t.Errorf("bucket %s was not a reliable extended measurement: %+v", key, rec)
+		}
+	}
+	var artifact struct {
+		Sensitivity *profile.Sensitivity `json:"sensitivity"`
+	}
+	data, err = os.ReadFile(done.Artifacts[core.StageSolve])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &artifact); err != nil {
+		t.Fatal(err)
+	}
+	if artifact.Sensitivity == nil || artifact.Sensitivity.Depth == nil {
+		t.Fatal("reliable retries were dropped instead of fitting the depth model")
+	}
+	var baseline, background *fakePPLCall
+	retried := 0
+	for i := range f.runner.pplCalls {
+		call := &f.runner.pplCalls[i]
+		if call.chunks != 8 {
+			continue
+		}
+		switch {
+		case !call.compare:
+			baseline = call
+		case strings.Contains(call.model, "background-depth-retry"):
+			background = call
+		case strings.Contains(call.model, "probe-depth-"):
+			retried++
+		}
+	}
+	if baseline == nil || background == nil || retried != 6 {
+		t.Fatalf("extended baseline/background/retries = %v/%v/%d", baseline, background, retried)
+	}
+	baselineLogits := strings.TrimSuffix(baseline.logits, ".partial")
+	if baselineLogits == "" || baselineLogits != background.logits || baselineLogits == filepath.Join(done.Config.WorkDir, "baseline-logits-probe.bin") {
+		t.Errorf("extended baseline and background did not share separate logits: %+v %+v", baseline, background)
+	}
+}
+
+func TestDepthProbeFallbackWarns(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		failRetry  bool
+		wantReason string
+	}{
+		{name: "low-signal", wantReason: "low signal after retry"},
+		{name: "retry-error", failRetry: true, wantReason: "retry failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newDepthFixture(t)
+			f.runner.kldForEval = func(path string, chunks int) (float64, bool) { return 0.01, true }
+			if test.failRetry {
+				f.runner.evalErr = func(model, corpus string) error {
+					calls := f.runner.pplCalls
+					if strings.Contains(model, "probe-depth-") && len(calls) > 0 && calls[len(calls)-1].chunks == 8 {
+						return errors.New("injected extended probe failure")
+					}
+					return nil
+				}
+			}
+			var out bytes.Buffer
+			if err := runDepthFixture(t, f, "depth-warn-"+test.name, &out); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"WARNING", "depth 0-0", test.wantReason, "flat depth fallback"} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("warning output lacks %q:\n%s", want, out.String())
+				}
+			}
+		})
+	}
+}
+
+func TestDepthProbeRetryPropagatesCancellation(t *testing.T) {
+	f := newDepthFixture(t)
+	f.runner.kldForEval = func(path string, chunks int) (float64, bool) { return 0.01, true }
+	f.runner.evalErr = func(model, corpus string) error {
+		calls := f.runner.pplCalls
+		if strings.Contains(model, "probe-depth-") && len(calls) > 0 && calls[len(calls)-1].chunks == 8 {
+			return context.Canceled
+		}
+		return nil
+	}
+	if err := runDepthFixture(t, f, "depth-cancel", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("extended depth retry cancellation = %v, want context.Canceled", err)
 	}
 }
 

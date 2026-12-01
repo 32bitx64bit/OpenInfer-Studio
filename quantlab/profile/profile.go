@@ -64,8 +64,8 @@ type Request struct {
 	// objective: per-tensor losses in KLD units derived from measured
 	// per-role sensitivities and the ExactLoss table (Sensitivity.Loss),
 	// allocated by an exact Lagrangian sweep over each tensor's convex
-	// frontier. Soft priors and SwiGLU coupling are not applied; hard floors
-	// apply only to tensors whose role was not probed. Requires ExactLoss.
+	// frontier. Automatic floor priors are scaled into KLD units; SwiGLU
+	// coupling is not applied. Hard floors apply to all tensors. Requires ExactLoss.
 	Sensitivity *Sensitivity
 }
 

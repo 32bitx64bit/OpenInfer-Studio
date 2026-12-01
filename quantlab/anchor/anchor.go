@@ -9,18 +9,15 @@
 //     Quantizable linear-attn projections (ssm_out, attn_qkv, attn_gate)
 //     receive the same attention soft prior as softmax Q/K/V — convert
 //     layout, not a model-family special case.
-//   - Embeddings receive a Q6_K soft prior and a hard floor (Q6_K, easing to
-//     Q5_K/Q4_K/Q3_K at low target bpw): rare-token input rows barely move
-//     corpus KLD but degrade generation, so the calibrated solver must not
-//     harvest them away. The output head (output.weight / lm_head) is a hard
-//     floor (Q6_K, easing to Q5_K/Q4_K at low target bpw) so token logits —
-//     especially EOS vs continue — stay sharp. Attention projections receive
-//     Q5_K; attention V gets an extra Q6_K ValuePrior.
-//     FFN down gets a separate DownPrior (Q6 historically; weaker Q4/Q5
-//     at low target bpw). Solvers fold priors into the loss landscape;
-//     they never hard-pin those tensors.
-//   - MoE routers (ffn_gate_inp) receive a hard floor. Explicit (user-pinned)
-//     and calibration-selected anchors are also hard floors.
+//   - Embeddings, output heads, per-layer embeddings, tied heads, and MoE
+//     routers receive weighted rank-distance soft priors. This preserves
+//     rare-token and routing pressure without making tight budgets infeasible.
+//     HardAutomaticFloors restores the legacy hard policy. Explicit
+//     (user-pinned) and calibration-selected anchors are always hard floors.
+//   - Attention projections receive Q5_K; attention V gets an extra Q6_K
+//     ValuePrior. FFN down gets a separate DownPrior (Q6 historically;
+//     weaker Q4/Q5 at low target bpw). Solvers fold priors into the loss
+//     landscape; they never hard-pin those tensors.
 package anchor
 
 import (
@@ -52,16 +49,22 @@ type Policy struct {
 	ValueWeight      float64
 	DownWeight       float64
 	ExpertDownWeight float64
-	// RouterFloor is the hard minimum dtype for MoE routers (ffn_gate_inp).
-	RouterFloor core.DType
-	// EmbeddingFloor is the hard minimum dtype for token embeddings. Like
+	// RouterFloor is the preferred minimum dtype for MoE routers
+	// (ffn_gate_inp); RouterWeight scales its soft rank-distance penalty.
+	RouterFloor  core.DType
+	RouterWeight float64
+	// HardAutomaticFloors restores the legacy policy: automatic embedding,
+	// output, per-layer embedding, tied-head, and router floors are hard.
+	// Explicit and calibration anchors are hard in either mode.
+	HardAutomaticFloors bool
+	// EmbeddingFloor is the preferred minimum dtype for token embeddings. Like
 	// OutputFloor it exists for generation quality, not corpus KLD: a
 	// Q2_K/Q3_XXS embedding table passes a short validation corpus while
 	// rare-token rows collapse.
 	EmbeddingFloor core.DType
-	// OutputFloor is the hard minimum dtype for the lm_head / output.weight.
-	// llama.cpp recipes keep this tensor high even at Q2; a soft prior is
-	// harvested on huge vocabs and the model then stops mid-generation.
+	// OutputFloor is the preferred minimum dtype for lm_head / output.weight
+	// (hard only under HardAutomaticFloors). llama.cpp recipes keep this tensor
+	// high even at Q2 so huge-vocabulary logit tails stay sharp.
 	OutputFloor core.DType
 	// Pattern sets; '*' is the only wildcard (see core.Anchor.Matches).
 	// AttentionPatterns default empty: softmax-attention priors are attached
@@ -87,6 +90,7 @@ func DefaultPolicy() Policy {
 		DownWeight:       1.0,
 		ExpertDownWeight: 1.0,
 		RouterFloor:      core.DTypeQ5_K_T,
+		RouterWeight:     1.0,
 		OutputFloor:      core.DTypeQ6_K,
 		// Exact name: "*token_embd*" would also match gemma3n/gemma4's
 		// per_layer_token_embd.weight, a separate (and huge) lookup table
@@ -99,10 +103,23 @@ func DefaultPolicy() Policy {
 	}
 }
 
+// LegacyPolicy returns DefaultPolicy with automatic floors made hard.
+// Explicit and calibration floors are hard under DefaultPolicy too.
+func LegacyPolicy() Policy {
+	p := DefaultPolicy()
+	p.HardAutomaticFloors = true
+	return p
+}
+
 // PolicyForBPW returns DefaultPolicy adjusted for a compression target.
 // bpw <= 0 preserves historical DefaultPolicy (Q6_K on V and on every down).
 func PolicyForBPW(bpw float64) Policy {
 	return DefaultPolicy().ApplyTargetBPW(bpw)
+}
+
+// LegacyPolicyForBPW is PolicyForBPW with legacy hard automatic floors.
+func LegacyPolicyForBPW(bpw float64) Policy {
+	return LegacyPolicy().ApplyTargetBPW(bpw)
 }
 
 // ApplyTargetBPW returns a copy of p with embedding/output floors and
@@ -175,6 +192,9 @@ func (p Policy) withDefaults() Policy {
 	if p.RouterFloor == "" {
 		p.RouterFloor = d.RouterFloor
 	}
+	if p.RouterWeight == 0 {
+		p.RouterWeight = d.RouterWeight
+	}
 	if p.OutputFloor == "" {
 		p.OutputFloor = d.OutputFloor
 	}
@@ -207,11 +227,15 @@ type Prior struct {
 	Pattern string          `json:"pattern"`
 	DType   core.DType      `json:"dtype"`
 	Weight  float64         `json:"weight"`
+	// PolicyFloor marks an automatic floor converted to a soft prior. The
+	// calibrated solver applies these rare-token/routing penalties while its
+	// measurements replace the ordinary attention/down heuristics.
+	PolicyFloor bool `json:"policyFloor,omitempty"`
 }
 
 // Set is the resolved anchor view over a specific tensor bank.
 type Set struct {
-	// Hard floors: explicit, calibration, output head, and router floors.
+	// Hard floors: explicit/calibration anchors and legacy automatic floors.
 	Hard []core.Anchor `json:"hard,omitempty"`
 	// Priors: soft preferences for embeddings/output and attention.
 	Priors []Prior `json:"priors,omitempty"`
@@ -342,26 +366,54 @@ func Derive(bank *core.TensorBank, explicit []core.Anchor, pol Policy) (*Set, er
 			})
 		case role == rolePerLayerEmbed && t.Quantizable() && pol.EmbeddingFloor != "":
 			// A separate lookup table, never the output head: the plain
-			// embedding floor applies even when token_embd is tied.
-			s.Hard = append(s.Hard, core.Anchor{
-				Kind: core.AnchorExplicit, Name: t.Name,
-				MinDType: pol.EmbeddingFloor, Reason: ReasonTokenEmbeddings,
-			})
+			// embedding preference applies even when token_embd is tied.
+			if pol.HardAutomaticFloors {
+				s.Hard = append(s.Hard, core.Anchor{
+					Kind: core.AnchorExplicit, Name: t.Name,
+					MinDType: pol.EmbeddingFloor, Reason: ReasonTokenEmbeddings,
+				})
+			} else {
+				s.Priors = append(s.Priors, Prior{
+					Kind: core.AnchorEmbedding, Pattern: t.Name,
+					DType: pol.EmbeddingFloor, Weight: pol.EmbeddingWeight, PolicyFloor: true,
+				})
+			}
 		case role == roleEmbed && t.Quantizable() && embedFloor != "":
-			s.Hard = append(s.Hard, core.Anchor{
-				Kind: core.AnchorExplicit, Name: t.Name,
-				MinDType: embedFloor, Reason: embedReason,
-			})
+			if pol.HardAutomaticFloors {
+				s.Hard = append(s.Hard, core.Anchor{
+					Kind: core.AnchorExplicit, Name: t.Name,
+					MinDType: embedFloor, Reason: embedReason,
+				})
+			} else {
+				s.Priors = append(s.Priors, Prior{
+					Kind: core.AnchorEmbedding, Pattern: t.Name,
+					DType: embedFloor, Weight: pol.EmbeddingWeight, PolicyFloor: true,
+				})
+			}
 		case role == roleOutput && t.Quantizable() && pol.OutputFloor != "":
-			s.Hard = append(s.Hard, core.Anchor{
-				Kind: core.AnchorExplicit, Name: t.Name,
-				MinDType: pol.OutputFloor, Reason: "output head",
-			})
+			if pol.HardAutomaticFloors {
+				s.Hard = append(s.Hard, core.Anchor{
+					Kind: core.AnchorExplicit, Name: t.Name,
+					MinDType: pol.OutputFloor, Reason: "output head",
+				})
+			} else {
+				s.Priors = append(s.Priors, Prior{
+					Kind: core.AnchorEmbedding, Pattern: t.Name,
+					DType: pol.OutputFloor, Weight: pol.EmbeddingWeight, PolicyFloor: true,
+				})
+			}
 		case role == roleRouter && t.Quantizable():
-			s.Hard = append(s.Hard, core.Anchor{
-				Kind: core.AnchorRouter, Name: t.Name,
-				MinDType: pol.RouterFloor, Reason: "moe router",
-			})
+			if pol.HardAutomaticFloors {
+				s.Hard = append(s.Hard, core.Anchor{
+					Kind: core.AnchorRouter, Name: t.Name,
+					MinDType: pol.RouterFloor, Reason: "moe router",
+				})
+			} else {
+				s.Priors = append(s.Priors, Prior{
+					Kind: core.AnchorRouter, Pattern: t.Name,
+					DType: pol.RouterFloor, Weight: pol.RouterWeight, PolicyFloor: true,
+				})
+			}
 		case role == roleRouter:
 			preserved = append(preserved, t.Name)
 		}
@@ -428,7 +480,7 @@ func Rank(d core.DType) int {
 // embedding table (tied tables carry the output-head reason instead).
 const ReasonTokenEmbeddings = "token embeddings"
 
-// RelaxEmbeddingFloor lowers the policy token-embedding floor on tensor
+// RelaxEmbeddingFloor lowers a legacy hard token-embedding floor on tensor
 // name to d when d is cheaper (ranks after) the current floor. Only the
 // untied-embedding policy anchor is touched: output-head, tied-embedding,
 // router and explicit floors never move. It reports whether a floor
@@ -502,12 +554,26 @@ func (s *Set) Preserved(t core.TensorDesc) bool {
 // otherwise each violated prior contributes Weight times its normalized rank
 // distance.
 func (s *Set) PriorLoss(t core.TensorDesc, target core.DType) float64 {
+	return s.priorLoss(t, target, false)
+}
+
+// PolicyFloorPriorLoss is PriorLoss restricted to automatic floors converted
+// to soft priors. Probe-calibrated losses already measure the ordinary role
+// heuristics, but not the rare-token and routing risks these floors protect.
+func (s *Set) PolicyFloorPriorLoss(t core.TensorDesc, target core.DType) float64 {
+	return s.priorLoss(t, target, true)
+}
+
+func (s *Set) priorLoss(t core.TensorDesc, target core.DType, policyFloorOnly bool) float64 {
 	if !target.IsQuant() || s.Preserved(t) {
 		return 0
 	}
 	rt := Rank(target)
 	var pen float64
 	for _, p := range s.Priors {
+		if policyFloorOnly && !p.PolicyFloor {
+			continue
+		}
 		if !matchPattern(p.Pattern, t.Name) {
 			continue
 		}

@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,6 +40,9 @@ type GateReport struct {
 	Value       float64         `json:"value,omitempty"`
 	Delta       float64         `json:"delta,omitempty"`
 	Pass        bool            `json:"pass"`
+	// NonIndependent marks a gate measured on the evaluation corpus because
+	// Deep had no disjoint final holdout. It never changes Pass by itself.
+	NonIndependent bool `json:"nonIndependent,omitempty"`
 }
 
 // RunReport is the final JSON summary of a completed run.
@@ -56,9 +60,13 @@ type RunReport struct {
 	// It is 0 only on explicit opt-out ("-gates none"); otherwise unset
 	// gates resolve to the effort profile defaults. GatesPass is vacuously
 	// true when it is 0.
-	GatesConfigured int                `json:"gatesConfigured"`
-	Measurements    []core.Measurement `json:"measurements"`
-	Search          searchSummary      `json:"search"`
+	GatesConfigured int `json:"gatesConfigured"`
+	// FinalValidationNonIndependent reports that a Deep run had no disjoint
+	// final holdout, so its gates used evaluation measurements. The flag is
+	// informational and does not affect publication by itself.
+	FinalValidationNonIndependent bool               `json:"finalValidationNonIndependent,omitempty"`
+	Measurements                  []core.Measurement `json:"measurements"`
+	Search                        searchSummary      `json:"search"`
 }
 
 // searchSummary is retained on the run report so old checkpoints that still
@@ -92,8 +100,8 @@ type reportFile struct {
 //     size, the move is treated as done and never repeated.
 //   - The artifact size is hard-checked against BudgetBytes (the FINAL
 //     artifact, metadata included) before anything is published.
-//   - Quality gates are evaluated into the run report; a failing gate does
-//     not block publish (GatesPass records the outcome).
+//   - Quality gates are evaluated into the run report before publication;
+//     failures block the model move unless GatesReportOnly is explicitly set.
 //   - Scratch cleanup runs only AFTER MarkComplete succeeds; a crash between
 //     completion and cleanup is healed by the next resume.
 //
@@ -146,8 +154,8 @@ func (e *Engine) stageEmit(ctx context.Context) error {
 			emitSrc, finalStat.Size(), cfg.BudgetBytes)
 	}
 
-	// Deep-effort verification: one full-corpus KLD evaluation of the final
-	// artifact. Gate outcomes land on the report; they do not abort publish.
+	// Deep-effort verification uses its independent final corpus. Gate outcomes
+	// land on the report before the default fail-closed publication check.
 	if err := e.finalValidation(ctx, emitSrc); err != nil {
 		return err
 	}
@@ -163,10 +171,6 @@ func (e *Engine) stageEmit(ctx context.Context) error {
 		Tools:       cfg.Tools,
 		CreatedAt:   e.now(),
 	}
-	if err := e.writeJSON(sidecarPath, &sidecar); err != nil {
-		return err
-	}
-
 	caps, err := e.caps(ctx, orchestrate.ToolPerplexity)
 	if err != nil {
 		return err
@@ -176,6 +180,12 @@ func (e *Engine) stageEmit(ctx context.Context) error {
 		return err
 	}
 	if err := e.writeJSON(reportPath, &report); err != nil {
+		return err
+	}
+	if !report.GatesPass && !cfg.GatesReportOnly {
+		return fmt.Errorf("pipeline: quality gates failed; report written to %s; model not published (use -gates-report-only to override)", reportPath)
+	}
+	if err := e.writeJSON(sidecarPath, &sidecar); err != nil {
 		return err
 	}
 
@@ -214,145 +224,239 @@ func (e *Engine) verifyEmitted(dest string, size uint64) error {
 	return nil
 }
 
-// finalValidationID is the measurement profile ID for the deep-effort
-// full-corpus verification pass.
+// finalValidationID is the measurement profile ID for the independent Deep
+// emit-time pass. Its metrics never feed search or refinement.
 func finalValidationID(profileID string) string { return profileID + "+final" }
 
-// finalValidation implements the deep effort preset's final verification:
-// one additional KLD evaluation of the final artifact using the same
-// EvalConfig chunks as evaluate (e.Extra.Chunks). Logits were captured at
-// Extra.Chunks; Chunks=0 (unlimited) against those logits is not comparable.
-//
-// When search accepted nothing and BestProfileID already has evaluate
-// KLD+p95, the extra pass is skipped — it would remeasure the same artifact
-// at the same chunk count. Gate outcomes are recorded against BestProfileID
-// (or +final when the extra pass did run).
-//
-// Extra-pass measurements are recorded under finalValidationID and
-// checkpointed immediately, so a crash anywhere later in emit resumes
-// without re-running the pass, and a completed emit never re-executes.
-// Gate failures are recorded on the report (GatesPass=false) but do not
-// abort publish: a multi-hour run still yields a GGUF.
-func (e *Engine) finalValidation(ctx context.Context, modelPath string) error {
+const (
+	finalValidationVersion = 1
+	finalBaselineID        = "baseline-final"
+)
+
+type finalValidationCheckpoint struct {
+	Version   int    `json:"version"`
+	Signature string `json:"signature"`
+}
+
+func (e *Engine) finalValidationMarkerPath() string {
+	return filepath.Join(e.workDir(), "final-validation.json")
+}
+func (e *Engine) finalLogitsPath() string {
+	return filepath.Join(e.workDir(), "baseline-logits-final.bin")
+}
+
+// deepFinalFallback reports whether a Deep run has no usable independent final
+// corpus, so its gates must reuse evaluation measurements and be flagged
+// non-independent. A configured-but-missing final corpus still fails closed in
+// finalCorpusPath; only an optional/unavailable one counts as a fallback.
+func (e *Engine) deepFinalFallback() bool {
 	if Effort(e.Run.Config.Effort) != EffortDeep {
-		return nil
+		return false
+	}
+	_, ok, err := e.finalCorpusPath()
+	return err == nil && !ok
+}
+
+// finalFallbackReason names why Deep has no independent final corpus.
+func (e *Engine) finalFallbackReason() string {
+	if reason := e.Run.Config.FinalCorpusWarning; reason != "" {
+		return reason
+	}
+	return "no disjoint final corpus (final.txt missing or empty)"
+}
+
+// finalCorpusPath returns the disjoint fourth partition. Older runs without
+// one retain a warned, non-independent evaluation-gate fallback.
+func (e *Engine) finalCorpusPath() (string, bool, error) {
+	if Effort(e.Run.Config.Effort) != EffortDeep {
+		return "", false, nil
 	}
 	cfg := e.Run.Config
-	bestID := e.Run.BestProfileID
-	id := finalValidationID(bestID)
+	path := cfg.FinalCorpus
+	if path == "" {
+		path = filepath.Join(filepath.Dir(cfg.EvalCorpus), "final.txt")
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || st.Size() == 0 {
+		if cfg.FinalCorpus != "" {
+			return "", false, fmt.Errorf("pipeline: Deep final corpus %s is missing or empty", path)
+		}
+		return "", false, nil
+	}
+	if err := validateDisjointCorpora(cfg.CalibrationCorpus, cfg.SearchCorpus, cfg.EvalCorpus, path); err != nil {
+		return "", false, fmt.Errorf("pipeline: Deep final validation: %w", err)
+	}
+	return path, true, nil
+}
+
+func (e *Engine) finalEvalConfig(corpus string) orchestrate.EvalConfig {
+	cfg := e.Run.Config
+	return orchestrate.EvalConfig{CorpusPath: corpus, CtxSize: cfg.CtxSize,
+		Chunks: e.Extra.Chunks, Threads: cfg.Threads, NGPULayers: -1}
+}
+
+func (e *Engine) finalValidationSignature(modelPath string, cfg orchestrate.EvalConfig,
+	caps *orchestrate.Capabilities) (string, error) {
+	modelSHA, err := e.cachedFileSHA(modelPath)
+	if err != nil {
+		return "", err
+	}
+	corpusSHA, err := e.cachedFileSHA(cfg.CorpusPath)
+	if err != nil {
+		return "", err
+	}
+	toolSHA, err := e.cachedFileSHA(e.Run.Config.Tools.LlamaPerplexity)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "v=%d\x00profile=%s\x00model=%s\x00corpus=%s\x00corpusSHA=%s\x00tool=%s\x00version=%s\x00ctx=%d\x00chunks=%d\x00threads=%d\x00ngl=%d\x00seed=%d",
+		finalValidationVersion, e.Run.BestProfileID, modelSHA, cfg.CorpusPath, corpusSHA, toolSHA,
+		caps.Version, cfg.CtxSize, cfg.Chunks, cfg.Threads, cfg.NGPULayers, cfg.Seed)
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func (e *Engine) finalMeasurementsComplete(cfg orchestrate.EvalConfig, caps *orchestrate.Capabilities) bool {
+	id := finalValidationID(e.Run.BestProfileID)
+	for _, required := range []struct {
+		profile string
+		metric  core.MetricKind
+	}{{finalBaselineID, core.MetricPerplexity}, {id, core.MetricPerplexity}, {id, core.MetricKLD}} {
+		if _, ok := e.measurementForEval(required.profile, required.metric, cfg, caps); !ok {
+			return false
+		}
+	}
+	for _, g := range e.resolvedGates() {
+		if g.Metric == core.MetricWorstDomainKLD {
+			continue
+		}
+		if _, ok := e.measurementForEval(id, g.Metric, cfg, caps); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) finalValidationComplete(sig string, cfg orchestrate.EvalConfig,
+	caps *orchestrate.Capabilities) bool {
+	data, err := os.ReadFile(e.finalValidationMarkerPath())
+	if err != nil {
+		return false
+	}
+	var marker finalValidationCheckpoint
+	if json.Unmarshal(data, &marker) != nil || marker.Version != finalValidationVersion || marker.Signature != sig {
+		return false
+	}
+	return e.finalMeasurementsComplete(cfg, caps)
+}
+
+// finalValidation always performs a fresh baseline and candidate pass on the
+// fourth corpus. A valid versioned completion marker is the only resume skip;
+// partial, legacy and ordinary evaluation records are never treated as final.
+func (e *Engine) finalValidation(ctx context.Context, modelPath string) error {
+	corpus, independent, err := e.finalCorpusPath()
+	if err != nil {
+		return err
+	}
+	if !independent {
+		if Effort(e.Run.Config.Effort) == EffortDeep {
+			e.printf("  WARNING: deep validation: %s; gates use non-independent evaluation measurements\n", e.finalFallbackReason())
+		}
+		return nil
+	}
+	e.Run.Config.FinalCorpus = corpus
 	caps, err := e.caps(ctx, orchestrate.ToolPerplexity)
 	if err != nil {
 		return err
 	}
-	evalCfg := orchestrate.EvalConfig{
-		CorpusPath: cfg.EvalCorpus,
-		CtxSize:    cfg.CtxSize,
-		Chunks:     e.Extra.Chunks,
-		Threads:    cfg.Threads,
-		NGPULayers: -1,
+	evalCfg := e.finalEvalConfig(corpus)
+	sig, err := e.finalValidationSignature(modelPath, evalCfg, caps)
+	if err != nil {
+		return err
 	}
-	_, hasKLD := e.measurementForEval(bestID, core.MetricKLD, evalCfg, caps)
-	_, hasP95 := e.measurementForEval(bestID, core.MetricP95KLD, evalCfg, caps)
-	_, hasFinal := e.measurementForEval(id, core.MetricKLD, evalCfg, caps)
-	skipExtra := hasKLD && hasP95
-	if !skipExtra && !hasFinal {
-		_, hasBaseline := e.measurementForEval("baseline", core.MetricPerplexity, evalCfg, caps)
-		if !e.recordedLogits(e.logitsPath(), evalCfg, caps) || !hasBaseline {
-			metrics, prov, err := e.captureBaselineLogits(ctx, evalCfg, caps,
-				e.logitsPath(), "deep final validation baseline")
-			if err != nil {
-				return err
-			}
-			if !metrics.HasPPL {
-				return fmt.Errorf("pipeline: deep final validation baseline produced no perplexity")
-			}
-			if err := e.recordMeasurement(core.Measurement{
-				ProfileID: "baseline", Metric: core.MetricPerplexity,
-				Value: metrics.Perplexity, Baseline: metrics.Perplexity, Prov: prov,
-			}); err != nil {
-				return err
-			}
-		}
-		m, err := e.evalModel(ctx, evalCfg, caps, modelPath, e.logitsPath())
-		if err != nil {
-			return fmt.Errorf("pipeline: deep final validation: %w", err)
-		}
-		if !m.HasMeanKLD {
-			return fmt.Errorf("pipeline: deep final validation produced no KLD")
-		}
-		prov, err := e.newEvalProvenance(evalCfg, caps)
-		if err != nil {
-			return err
-		}
-		if err := e.recordMeasurement(core.Measurement{
-			ProfileID: id,
-			Metric:    core.MetricKLD,
-			Value:     m.MeanKLD,
-			Baseline:  0,
-			Delta:     m.MeanKLD,
-			Prov:      prov,
-		}); err != nil {
-			return err
-		}
-		if m.HasP95 {
-			if err := e.recordMeasurement(core.Measurement{
-				ProfileID: id,
-				Metric:    core.MetricP95KLD,
-				Value:     m.P95KLD,
-				Baseline:  0,
-				Delta:     m.P95KLD,
-				Prov:      prov,
-			}); err != nil {
+	if e.finalValidationComplete(sig, evalCfg, caps) {
+		return nil
+	}
+	// Invalidate every partial final artifact before the fresh pass.
+	_ = os.Remove(e.finalValidationMarkerPath())
+	baseline, baseProv, err := e.captureBaselineLogits(ctx, evalCfg, caps, e.finalLogitsPath(), "deep final validation baseline")
+	if err != nil {
+		return err
+	}
+	if !baseline.HasPPL {
+		return fmt.Errorf("pipeline: deep final validation baseline produced no perplexity")
+	}
+	baseProv.FinalValidation, baseProv.IndependentCorpus = true, true
+	if err := e.recordMeasurement(core.Measurement{ProfileID: finalBaselineID,
+		Metric: core.MetricPerplexity, Value: baseline.Perplexity,
+		Baseline: baseline.Perplexity, Prov: baseProv}); err != nil {
+		return err
+	}
+	m, err := e.evalModel(ctx, evalCfg, caps, modelPath, e.finalLogitsPath())
+	if err != nil {
+		return fmt.Errorf("pipeline: deep final validation: %w", err)
+	}
+	if !m.HasMeanKLD || !m.HasPPL {
+		return fmt.Errorf("pipeline: deep final validation requires candidate KLD and perplexity")
+	}
+	prov, err := e.newEvalProvenance(evalCfg, caps)
+	if err != nil {
+		return err
+	}
+	prov = provenanceWithTokenCount(prov, m)
+	prov.FinalValidation, prov.IndependentCorpus = true, true
+	id := finalValidationID(e.Run.BestProfileID)
+	add := func(metric core.MetricKind, value, base float64) error {
+		return e.recordMeasurement(core.Measurement{ProfileID: id, Metric: metric,
+			Value: value, Baseline: base, Delta: value - base, Prov: prov})
+	}
+	if err := add(core.MetricKLD, m.MeanKLD, 0); err != nil {
+		return err
+	}
+	for _, aux := range []struct {
+		metric  core.MetricKind
+		value   float64
+		present bool
+	}{{core.MetricP95KLD, m.P95KLD, m.HasP95}, {core.MetricMaxKLD, m.MaxKLD, m.HasMax},
+		{core.MetricCVaRKLD, m.CVaRKLD, m.HasCVaR}, {core.MetricRMSDeltaP, m.RMSDeltaP, m.HasRMS},
+		{core.MetricTop1Disagreement, 1 - m.SameTop, m.HasSameTop}} {
+		if aux.present {
+			if err := add(aux.metric, aux.value, 0); err != nil {
 				return err
 			}
 		}
-		for _, aux := range []struct {
-			metric  core.MetricKind
-			value   float64
-			present bool
-		}{
-			{core.MetricMaxKLD, m.MaxKLD, m.HasMax},
-			{core.MetricCVaRKLD, m.CVaRKLD, m.HasCVaR},
-			{core.MetricRMSDeltaP, m.RMSDeltaP, m.HasRMS},
-			{core.MetricTop1Disagreement, 1 - m.SameTop, m.HasSameTop},
-		} {
-			if aux.present {
-				if err := e.recordMeasurement(core.Measurement{
-					ProfileID: id, Metric: aux.metric, Value: aux.value,
-					Baseline: 0, Delta: aux.value, Prov: prov,
-				}); err != nil {
-					return err
-				}
-			}
+	}
+	if err := add(core.MetricPerplexity, m.Perplexity, baseline.Perplexity); err != nil {
+		return err
+	}
+	e.printf("  deep validation: independent final mean KLD %.6f (p95 %.6f), PPL %.6f\n", m.MeanKLD, m.P95KLD, m.Perplexity)
+	complete := e.finalMeasurementsComplete(evalCfg, caps)
+	if err := e.Store.Save(e.Run); err != nil {
+		return fmt.Errorf("pipeline: deep final validation checkpoint: %w", err)
+	}
+	if complete {
+		if err := e.writeJSON(e.finalValidationMarkerPath(), &finalValidationCheckpoint{
+			Version: finalValidationVersion, Signature: sig}); err != nil {
+			return fmt.Errorf("pipeline: deep final validation completion marker: %w", err)
 		}
-		e.printf("  deep validation: mean KLD %.6f (p95 %.6f)\n", m.MeanKLD, m.P95KLD)
-		// Checkpoint the pass immediately: a crash before emit completes
-		// must not re-run it on resume.
-		if err := e.Store.Save(e.Run); err != nil {
-			return fmt.Errorf("pipeline: deep final validation checkpoint: %w", err)
-		}
+	} else {
+		e.printf("  WARNING: deep validation: required final gate metrics are missing; pass remains unmarked\n")
 	}
 	for _, g := range e.resolvedGates() {
 		m, ok := e.gateMeasurement(g.Metric, caps)
 		if !ok || !g.Passes(m) {
-			e.printf("  deep validation: gate %s failed (measured=%v); publishing anyway\n", g.Metric, ok)
+			e.printf("  deep validation: gate %s failed (measured=%v)\n", g.Metric, ok)
 		}
 	}
 	return nil
 }
 
-// gateMeasurement returns the measurement a gate is evaluated against: the
-// deep final-validation measurement when present, else the best profile's.
-// The virtual worst-domain metric resolves to the maximum recorded
-// per-domain KLD.
+// gateMeasurement reads final-corpus provenance whenever Deep independent
+// validation is available. It never substitutes an earlier evaluation PPL or
+// KLD for a missing final measurement. The virtual worst-domain metric stays
+// on its separately recorded domain holdouts.
 func (e *Engine) gateMeasurement(metric core.MetricKind, caps *orchestrate.Capabilities) (core.Measurement, bool) {
-	evalCfg := orchestrate.EvalConfig{
-		CorpusPath: e.Run.Config.EvalCorpus,
-		CtxSize:    e.Run.Config.CtxSize,
-		Chunks:     e.Extra.Chunks,
-		Threads:    e.Run.Config.Threads,
-		NGPULayers: -1,
-	}
+	evalCfg := e.finalEvalConfig(e.Run.Config.EvalCorpus)
 	if metric == core.MetricWorstDomainKLD {
 		domains, err := e.evalableDomainEvalPaths()
 		if err != nil || len(domains) == 0 {
@@ -375,13 +479,21 @@ func (e *Engine) gateMeasurement(metric core.MetricKind, caps *orchestrate.Capab
 		max.Metric = core.MetricWorstDomainKLD
 		return max, true
 	}
-	if m, ok := e.measurementForEval(finalValidationID(e.Run.BestProfileID), metric, evalCfg, caps); ok {
-		return m, true
+	if Effort(e.Run.Config.Effort) == EffortDeep && e.Run.Config.FinalCorpus != "" {
+		finalCfg := e.finalEvalConfig(e.Run.Config.FinalCorpus)
+		return e.measurementForEval(finalValidationID(e.Run.BestProfileID), metric, finalCfg, caps)
 	}
-	if m, ok := e.measurementForEval(e.Run.BestProfileID, metric, evalCfg, caps); ok {
-		return m, true
+	if corpus, ok, err := e.finalCorpusPath(); err != nil {
+		return core.Measurement{}, false
+	} else if ok {
+		finalCfg := e.finalEvalConfig(corpus)
+		return e.measurementForEval(finalValidationID(e.Run.BestProfileID), metric, finalCfg, caps)
 	}
-	return core.Measurement{}, false
+	m, ok := e.measurementForEval(e.Run.BestProfileID, metric, evalCfg, caps)
+	if ok && e.deepFinalFallback() {
+		m.Prov.NonIndependent = true
+	}
+	return m, ok
 }
 
 func (e *Engine) buildReport(path string, size int64, caps *orchestrate.Capabilities) (RunReport, error) {
@@ -411,11 +523,17 @@ func (e *Engine) buildReport(path string, size int64, caps *orchestrate.Capabili
 		}
 	}
 	gates := e.resolvedGates()
+	fallback := e.deepFinalFallback()
+	report.FinalValidationNonIndependent = fallback
 	report.GatesPass = true
 	for _, g := range gates {
 		gr := GateReport{Metric: g.Metric, MaxDelta: g.MaxDelta, MaxAbsolute: g.MaxAbsolute}
+		// Domain holdouts are separate from evaluation and the final corpus;
+		// they are not part of the Deep final-validation independence claim.
+		gr.NonIndependent = fallback && g.Metric != core.MetricWorstDomainKLD
 		if m, ok := e.gateMeasurement(g.Metric, caps); ok {
 			gr.Measured, gr.Value, gr.Delta, gr.Pass = true, m.Value, m.Delta, g.Passes(m)
+			gr.NonIndependent = gr.NonIndependent || m.Prov.NonIndependent
 		} else if g.Metric == core.MetricWorstDomainKLD {
 			// Domain holdouts run during evaluate. A skipped search never
 			// measured them; that is not a failed Q3.

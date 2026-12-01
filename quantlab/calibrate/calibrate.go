@@ -106,11 +106,12 @@ type Config struct {
 	Seed    int64
 
 	// CalibPercent is the percentage of records (0-100) assigned to the
-	// calibration corpus. SearchPercent reserves a tuning-only holdout; the
-	// remainder goes to final evaluation. SearchPercent zero preserves the
-	// legacy two-way split.
+	// calibration corpus. SearchPercent reserves a tuning-only holdout and
+	// FinalPercent reserves an independent Deep-validation holdout; the
+	// remainder goes to evaluation. Zero values preserve the legacy split.
 	CalibPercent  int
 	SearchPercent int
+	FinalPercent  int
 
 	// MaxRecordBytes bounds a single normalized record; larger records are
 	// skipped. 0 defaults to 64 KiB.
@@ -140,6 +141,7 @@ type Stats struct {
 	CalibRecords   int
 	SearchRecords  int
 	EvalRecords    int
+	FinalRecords   int
 	TotalTokens    int
 	DomainCounts   map[string]int
 	DistinctHashes int
@@ -233,8 +235,8 @@ func validateConfig(cfg *Config) error {
 	if cfg.CalibPercent < 0 || cfg.CalibPercent > 100 {
 		return errors.New("calibrate: CalibPercent must be in [0,100]")
 	}
-	if cfg.SearchPercent < 0 || cfg.CalibPercent+cfg.SearchPercent > 100 {
-		return errors.New("calibrate: SearchPercent must be >= 0 and CalibPercent+SearchPercent must be <= 100")
+	if cfg.SearchPercent < 0 || cfg.FinalPercent < 0 || cfg.CalibPercent+cfg.SearchPercent+cfg.FinalPercent > 100 {
+		return errors.New("calibrate: SearchPercent and FinalPercent must be >= 0 and all requested partitions must total <= 100")
 	}
 	seen := map[string]bool{}
 	for i, d := range cfg.Domains {
@@ -264,6 +266,7 @@ type BuildResult struct {
 	CalibRecords  []Record
 	SearchRecords []Record
 	EvalRecords   []Record
+	FinalRecords  []Record
 }
 
 // collect streams all sources, normalizes, dedupes, applies quotas, then
@@ -340,6 +343,9 @@ func collect(ctx context.Context, cfg *Config) (*BuildResult, error) {
 		case bucket < uint64(cfg.CalibPercent+cfg.SearchPercent):
 			res.SearchRecords = append(res.SearchRecords, r)
 			res.Stats.SearchRecords++
+		case bucket < uint64(cfg.CalibPercent+cfg.SearchPercent+cfg.FinalPercent):
+			res.FinalRecords = append(res.FinalRecords, r)
+			res.Stats.FinalRecords++
 		default:
 			res.EvalRecords = append(res.EvalRecords, r)
 			res.Stats.EvalRecords++
@@ -365,19 +371,31 @@ func collect(ctx context.Context, cfg *Config) (*BuildResult, error) {
 			moveLast(&res.EvalRecords, &res.SearchRecords)
 		}
 	}
-	if cfg.CalibPercent+cfg.SearchPercent < 100 && len(res.EvalRecords) == 0 {
+	if cfg.FinalPercent > 0 && len(res.FinalRecords) == 0 {
+		if !moveLast(&res.CalibRecords, &res.FinalRecords) {
+			if !moveLast(&res.EvalRecords, &res.FinalRecords) {
+				moveLast(&res.SearchRecords, &res.FinalRecords)
+			}
+		}
+	}
+	if cfg.CalibPercent+cfg.SearchPercent+cfg.FinalPercent < 100 && len(res.EvalRecords) == 0 {
 		if !moveLast(&res.CalibRecords, &res.EvalRecords) {
-			moveLast(&res.SearchRecords, &res.EvalRecords)
+			if !moveLast(&res.SearchRecords, &res.EvalRecords) {
+				moveLast(&res.FinalRecords, &res.EvalRecords)
+			}
 		}
 	}
 	if cfg.CalibPercent > 0 && len(res.CalibRecords) == 0 {
 		if !moveLast(&res.EvalRecords, &res.CalibRecords) {
-			moveLast(&res.SearchRecords, &res.CalibRecords)
+			if !moveLast(&res.SearchRecords, &res.CalibRecords) {
+				moveLast(&res.FinalRecords, &res.CalibRecords)
+			}
 		}
 	}
 	res.Stats.CalibRecords = len(res.CalibRecords)
 	res.Stats.SearchRecords = len(res.SearchRecords)
 	res.Stats.EvalRecords = len(res.EvalRecords)
+	res.Stats.FinalRecords = len(res.FinalRecords)
 	if err := res.Stats.validate(cfg); err != nil {
 		return nil, err
 	}
@@ -397,7 +415,10 @@ func (s Stats) validate(cfg *Config) error {
 	if cfg.SearchPercent > 0 && s.SearchRecords == 0 {
 		return fmt.Errorf("calibrate: tuning holdout is empty; provide more source records")
 	}
-	if cfg.CalibPercent+cfg.SearchPercent < 100 && s.EvalRecords == 0 {
+	if cfg.FinalPercent > 0 && s.FinalRecords == 0 {
+		return fmt.Errorf("calibrate: independent final holdout is empty; provide more unique source records")
+	}
+	if cfg.CalibPercent+cfg.SearchPercent+cfg.FinalPercent < 100 && s.EvalRecords == 0 {
 		return fmt.Errorf("calibrate: evaluation holdout is empty; provide more source records")
 	}
 	return nil
@@ -546,6 +567,7 @@ type Manifest struct {
 	PartitionSalt string         `json:"partitionSalt,omitempty"`
 	CalibPercent  int            `json:"calibPercent"`
 	SearchPercent int            `json:"searchPercent,omitempty"`
+	FinalPercent  int            `json:"finalPercent,omitempty"`
 	Sources       []SourceInfo   `json:"sources"`
 	DomainMix     map[string]int `json:"domainMix"`
 	Stats         struct {
@@ -553,6 +575,7 @@ type Manifest struct {
 		CalibRecords  int `json:"calibRecords"`
 		SearchRecords int `json:"searchRecords,omitempty"`
 		EvalRecords   int `json:"evalRecords"`
+		FinalRecords  int `json:"finalRecords,omitempty"`
 		TotalTokens   int `json:"totalTokens"`
 	} `json:"stats"`
 	// Outputs maps output basename to its hex sha256.
@@ -583,6 +606,7 @@ func WriteCorpus(ctx context.Context, dir string, res *BuildResult, cfg *Config)
 		PartitionSalt: cfg.PartitionSalt,
 		CalibPercent:  cfg.CalibPercent,
 		SearchPercent: cfg.SearchPercent,
+		FinalPercent:  cfg.FinalPercent,
 		DomainMix:     res.Stats.DomainCounts,
 		Outputs: map[string]string{
 			"calibration.txt": calibHash,
@@ -595,6 +619,13 @@ func WriteCorpus(ctx context.Context, dir string, res *BuildResult, cfg *Config)
 			return nil, err
 		}
 		m.Outputs["search.txt"] = searchHash
+	}
+	if cfg.FinalPercent > 0 {
+		finalHash, err := writeRecordsAtomic(ctx, filepath.Join(dir, "final.txt"), res.FinalRecords)
+		if err != nil {
+			return nil, err
+		}
+		m.Outputs["final.txt"] = finalHash
 	}
 	// Per-domain evaluation corpora: with more than one domain, emit
 	// evaluation-<domain>.txt files so the pipeline can stratify KLD gates
@@ -609,6 +640,7 @@ func WriteCorpus(ctx context.Context, dir string, res *BuildResult, cfg *Config)
 	m.Stats.CalibRecords = res.Stats.CalibRecords
 	m.Stats.SearchRecords = res.Stats.SearchRecords
 	m.Stats.EvalRecords = res.Stats.EvalRecords
+	m.Stats.FinalRecords = res.Stats.FinalRecords
 	m.Stats.TotalTokens = res.Stats.TotalTokens
 
 	// Per-source info: count and chained hash, computed in source order from
@@ -617,6 +649,7 @@ func WriteCorpus(ctx context.Context, dir string, res *BuildResult, cfg *Config)
 	counts := map[string]int{}
 	allRecords := append(append([]Record{}, res.CalibRecords...), res.SearchRecords...)
 	allRecords = append(allRecords, res.EvalRecords...)
+	allRecords = append(allRecords, res.FinalRecords...)
 	for _, r := range allRecords {
 		h, ok := chains[r.Domain]
 		if !ok {

@@ -11,7 +11,7 @@ import (
 
 // CacheVersion is the on-disk schema version. Loading any other version is a
 // hard error; caches are never silently migrated.
-const CacheVersion = 1
+const CacheVersion = 2
 
 // CacheEntry is one measured candidate loss with full provenance.
 type CacheEntry struct {

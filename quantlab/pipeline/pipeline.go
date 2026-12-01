@@ -37,6 +37,9 @@ func OSRunner() orchestrate.OSRunner {
 // zero CLI flags.
 type ExtraConfig struct {
 	Chunks int `json:"chunks,omitempty"`
+	// NoImatrix disables automatic importance-matrix generation and removes
+	// IQ rungs from the solver lattice.
+	NoImatrix bool `json:"noImatrix,omitempty"`
 	// ExactEstimatorOff disables the solve-time exact loss table.
 	ExactEstimatorOff bool `json:"exactEstimatorOff,omitempty"`
 	// ScaleFold forces the AWQ-style scale-folding stage on. NoScaleFold
@@ -89,6 +92,9 @@ type ExtraConfig struct {
 	// NoPricedPins pins small unprobed roles to their highest-fidelity rung
 	// instead of pricing them from their family's measured KLD/wSSE.
 	NoPricedPins bool `json:"noPricedPins,omitempty"`
+	// HardAnchorFloors restores legacy hard automatic embedding/output/router
+	// floors instead of soft rank-distance priors.
+	HardAnchorFloors bool `json:"hardAnchorFloors,omitempty"`
 	// NoEmbedRowFloor keeps the fixed token-embedding floor instead of the
 	// data-free per-row error check over the whole vocabulary.
 	NoEmbedRowFloor bool `json:"noEmbedRowFloor,omitempty"`
@@ -97,6 +103,8 @@ type ExtraConfig struct {
 	NoTailProbe bool `json:"noTailProbe,omitempty"`
 	// NoRefine skips the in-context refinement rounds in the search stage.
 	NoRefine bool `json:"noRefine,omitempty"`
+	// LegacyRefineGain restores the old 1% minimum p95 improvement threshold.
+	LegacyRefineGain bool `json:"legacyRefineGain,omitempty"`
 	// FoldedSourcePath / FoldedImatrixPath record the fold redirect once
 	// applied (persisted sidecar; resume-safe).
 	FoldedSourcePath  string `json:"foldedSourcePath,omitempty"`
@@ -149,10 +157,6 @@ type Engine struct {
 
 	hashMu     sync.Mutex
 	fileHashes map[string]cachedFileHash
-
-	// probeSharedCorpusWarned suppresses repeat warnings when probes must
-	// share the final evaluation corpus.
-	probeSharedCorpusWarned bool
 }
 
 type cachedFileHash struct {
@@ -439,9 +443,109 @@ func (e *Engine) writeJSON(path string, v any) error {
 	return os.Rename(tmp, path)
 }
 
+// ensureImatrix generates the standalone pipeline's default importance
+// matrix before any anchor or solver decisions expose IQ rungs. Generation is
+// fail-open: an unavailable or broken tool leaves the legacy no-imatrix path
+// in place, with a warning, rather than admitting unusable IQ candidates.
+func (e *Engine) ensureImatrix(ctx context.Context) error {
+	if e.Extra.NoImatrix {
+		e.printf("  imatrix: WARNING: disabled by -no-imatrix; IQ dtypes unavailable\n")
+		return nil
+	}
+	if e.imatrixPath() != "" {
+		return nil // an explicit or previously generated file wins
+	}
+	cfg := e.Run.Config
+	if cfg.Tools.LlamaImatrix == "" {
+		e.printf("  imatrix: WARNING: llama-imatrix not configured; IQ dtypes unavailable\n")
+		return nil
+	}
+	if cfg.CalibrationCorpus == "" {
+		e.printf("  imatrix: WARNING: no calibration corpus; IQ dtypes unavailable\n")
+		return nil
+	}
+	dst := filepath.Join(e.workDir(), "imatrix.gguf")
+	if e.DryRun {
+		e.printf("plan: generate imatrix from %s\n", cfg.CalibrationCorpus)
+		return nil
+	}
+	usable := func(path string) error {
+		st, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() || st.Size() == 0 {
+			return fmt.Errorf("tool produced no imatrix output")
+		}
+		stats, err := profile.LoadImatrix(path)
+		if err != nil {
+			return err
+		}
+		if len(stats) == 0 {
+			return fmt.Errorf("imatrix contains no per-tensor stats")
+		}
+		return nil
+	}
+	checkpoint := func(path string) error {
+		e.Run.Config.ImatrixPath = path
+		if err := e.Store.Save(e.Run); err != nil {
+			return fmt.Errorf("checkpoint imatrix: %w", err)
+		}
+		return nil
+	}
+	if _, err := os.Stat(dst); err == nil {
+		if err := usable(dst); err == nil {
+			if err := checkpoint(dst); err != nil {
+				return err
+			}
+			e.printf("  imatrix: reused %s\n", dst)
+			return nil
+		} else {
+			e.printf("  imatrix: WARNING: discarded invalid cached output: %v\n", err)
+		}
+	}
+	if err := os.MkdirAll(e.workDir(), 0o755); err != nil {
+		return err
+	}
+	tmp := dst + ".partial"
+	_ = os.Remove(tmp)
+	defer os.Remove(tmp)
+	argv := []string{"-m", cfg.SourcePath, "-f", cfg.CalibrationCorpus, "-o", tmp}
+	if cfg.Threads > 0 {
+		argv = append(argv, "-t", strconv.Itoa(cfg.Threads))
+	}
+	iv := orchestrate.Invocation{Tool: orchestrate.ToolLlamaImatrix, Path: cfg.Tools.LlamaImatrix, Argv: argv}
+	if err := iv.Validate(); err != nil {
+		e.printf("  imatrix: WARNING: invalid generation request: %v; IQ dtypes unavailable\n", err)
+		return nil
+	}
+	if _, err := runOK(ctx, e.Runner, iv); err != nil {
+		if isCancel(err) {
+			return err
+		}
+		e.printf("  imatrix: WARNING: generation failed: %v; IQ dtypes unavailable\n", err)
+		return nil
+	}
+	if err := usable(tmp); err != nil {
+		e.printf("  imatrix: WARNING: invalid generation output: %v; IQ dtypes unavailable\n", err)
+		return nil
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return fmt.Errorf("publish imatrix: %w", err)
+	}
+	if err := checkpoint(dst); err != nil {
+		return err
+	}
+	e.printf("  imatrix: generated %s\n", dst)
+	return nil
+}
+
 // stageAssemble builds the TensorBank from the source GGUF. The bank is
 // persisted inside the checkpoint so later stages never re-parse the source.
 func (e *Engine) stageAssemble(ctx context.Context) error {
+	if err := e.ensureImatrix(ctx); err != nil {
+		return err
+	}
 	src := e.Run.Config.SourcePath
 	s, err := tensorbank.OpenSource(src)
 	if err != nil {
@@ -749,6 +853,10 @@ func (e *Engine) stageSolve(ctx context.Context) error {
 				e.printSensitivity(sens)
 			}
 		}
+	} else if !e.Extra.NoSensitivity && e.effortProfile().SensitivityProbes && e.exactEstimatorEnabled() {
+		if _, ok := e.searchCorpusPath(); !ok {
+			e.printf("  WARNING: sensitivity: no verified disjoint search corpus; skipping tuning probes\n")
+		}
 	}
 	res, err := profile.Solve(req)
 	if err != nil {
@@ -791,7 +899,7 @@ type solveArtifact struct {
 
 // loadLossCache loads the optional measured-loss cache from the work dir,
 // falling back to the store sidecar (runID.loss-cache.json) so a resumed
-// job still sees search-written entries after scratch cleanup. A missing
+// job still sees absolute measured entries after scratch cleanup. A missing
 // file yields nil; identity mismatch also yields nil so a stale cache never
 // silently leaks, and never fails the run.
 func (e *Engine) loadLossCache() *profile.Cache {

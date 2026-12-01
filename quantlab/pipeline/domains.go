@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -155,22 +156,96 @@ func (e *Engine) logitsDomainPath(_ string) string {
 	return head + "-domain.bin"
 }
 
-// searchCorpusPath resolves the tuning-only holdout. It is deliberately
-// distinct from evaluation.txt, which remains untouched until final scoring.
+// corpusRecordHashes returns hashes of normalized records. Both the native
+// record separator and blank-line records are recognized so supplied manifests
+// cannot hide shared text behind formatting differences.
+func corpusRecordHashes(path string) (map[string]struct{}, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	out := map[string]struct{}{}
+	separator := "\n\n"
+	if strings.Contains(text, "\n\n====\n\n") {
+		// Native records may themselves contain blank lines (notably code).
+		separator = "\n\n====\n\n"
+	}
+	for _, record := range strings.Split(text, separator) {
+		normalized := strings.Join(strings.Fields(record), " ")
+		if normalized != "" {
+			sum := sha256.Sum256([]byte(normalized))
+			out[string(sum[:])] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// validateDisjointCorpora rejects aliases and any shared normalized record.
+// Empty paths denote unavailable optional partitions and are not compared.
+func validateDisjointCorpora(paths ...string) error {
+	type namedPath struct{ name, path string }
+	names := []string{"calibration", "search", "evaluation", "final"}
+	var present []namedPath
+	for i, path := range paths {
+		if path == "" {
+			continue
+		}
+		st, err := os.Stat(path)
+		if err != nil || st.IsDir() {
+			if err == nil {
+				err = fmt.Errorf("not a file")
+			}
+			return fmt.Errorf("pipeline: %s corpus %s is unavailable: %w", names[i], path, err)
+		}
+		present = append(present, namedPath{names[i], path})
+	}
+	for i := range present {
+		for j := i + 1; j < len(present); j++ {
+			a, _ := os.Stat(present[i].path)
+			b, _ := os.Stat(present[j].path)
+			if a != nil && b != nil && os.SameFile(a, b) {
+				return fmt.Errorf("pipeline: %s and %s corpora refer to the same file", present[i].name, present[j].name)
+			}
+		}
+	}
+	hashes := make([]map[string]struct{}, len(present))
+	for i, p := range present {
+		h, err := corpusRecordHashes(p.path)
+		if err != nil {
+			return fmt.Errorf("pipeline: read %s corpus: %w", p.name, err)
+		}
+		hashes[i] = h
+	}
+	for i := range present {
+		for j := i + 1; j < len(present); j++ {
+			for h := range hashes[i] {
+				if _, ok := hashes[j][h]; ok {
+					return fmt.Errorf("pipeline: %s and %s corpora share a normalized record", present[i].name, present[j].name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// searchCorpusPath resolves only a verified tuning-only holdout. Missing,
+// aliased or record-overlapping paths disable tuning rather than contaminating
+// evaluation or independent final validation.
 func (e *Engine) searchCorpusPath() (string, bool) {
 	path := e.Run.Config.SearchCorpus
 	if path == "" {
-		// Backward-compatible discovery for checkpoints created before
-		// SearchCorpus was persisted.
 		path = filepath.Join(filepath.Dir(e.Run.Config.EvalCorpus), "search.txt")
 	}
 	st, err := os.Stat(path)
 	if err != nil || st.IsDir() || st.Size() == 0 {
 		return path, false
 	}
-	evalAbs, _ := filepath.Abs(e.Run.Config.EvalCorpus)
-	searchAbs, _ := filepath.Abs(path)
-	return path, searchAbs != evalAbs
+	if err := validateDisjointCorpora(e.Run.Config.CalibrationCorpus, path,
+		e.Run.Config.EvalCorpus, e.Run.Config.FinalCorpus); err != nil {
+		return path, false
+	}
+	return path, true
 }
 
 func (e *Engine) searchLogitsPath() string {

@@ -66,6 +66,11 @@ type FallbackEstimator struct {
 	// calib corrects heuristic losses toward measured behavior; nil
 	// disables calibration.
 	calib *Calibration
+	// exactUnitScale aligns exact estimates to calibrated heuristic units.
+	// Zero selects exactUnitAlign. disableCalibration is set when an exact
+	// table has no valid overlap, keeping the whole mixed solve uncalibrated.
+	exactUnitScale     float64
+	disableCalibration bool
 	// roleScale scales the role factor; 0 means 1 (untouched).
 	roleScale float64
 	// targetBPW, when > 0, lets role() harvest FFN harder at Q3-ish budgets.
@@ -286,37 +291,54 @@ func lossScale(elements uint64) float64 {
 // count), 0.5 when an imatrix exists but lacks this tensor, and 0.3 with no
 // imatrix at all. HEURISTIC — see the package and type docs.
 func (e *FallbackEstimator) Estimate(t core.TensorDesc, target core.DType) (loss, confidence float64) {
-	if sse, weighted, ok := e.exactSSE(t, target); ok {
-		// Relative weighted MSE per weight replaces the analytic
-		// severity*codebook terms; the functional priors stay because the
-		// reconstruction error cannot see them. Weighted sums normalize by
-		// the tensor's mean importance so the result is a per-weight
-		// relative distortion comparable with baseSeverity.
-		norm := float64(t.Elements)
-		if weighted {
-			if m := impMean(e, t.Name); m > 0 {
-				norm *= m
-			}
-		}
-		rel := sse / norm
-		if rel < 0 || math.IsNaN(rel) {
-			rel = 0
-		}
-		loss = exactUnitAlign * rel * e.role(t.Name) *
-			depthFactor(t.Name) * e.imatrixFactor(t.Name) *
-			lossScale(t.Elements)
-		confidence = 0.8
-		if weighted {
-			confidence = 0.9
-			if st, ok := e.stats(t.Name); ok {
-				confidence = math.Max(confidence, 0.6+0.2*math.Min(1, float64(st.Samples)/4096.0))
-			}
-		}
+	unit := e.exactUnitScale
+	if unit <= 0 {
+		unit = exactUnitAlign
+	}
+	if loss, confidence, ok := e.exactEstimate(t, target, unit); ok {
 		return loss, confidence
 	}
 	loss, confidence = e.heuristic(t, target)
-	loss = e.calibrate(t, target, loss)
+	if !e.disableCalibration {
+		loss = e.calibrate(t, target, loss)
+	}
 	return loss, confidence
+}
+
+// exactEstimate maps importance-weighted SSE into the solver objective with
+// unitAlign. Keeping the conversion separate lets calibration compute one
+// overlap ratio without recursively applying the ratio being fitted.
+func (e *FallbackEstimator) exactEstimate(t core.TensorDesc, target core.DType, unitAlign float64) (loss, confidence float64, ok bool) {
+	sse, weighted, ok := e.exactSSE(t, target)
+	if !ok {
+		return 0, 0, false
+	}
+	// Relative weighted MSE per weight replaces the analytic
+	// severity*codebook terms; the functional priors stay because the
+	// reconstruction error cannot see them. Weighted sums normalize by the
+	// tensor's mean importance so the result is a per-weight relative
+	// distortion comparable with baseSeverity.
+	norm := float64(t.Elements)
+	if weighted {
+		if m := impMean(e, t.Name); m > 0 {
+			norm *= m
+		}
+	}
+	rel := sse / norm
+	if rel < 0 || math.IsNaN(rel) {
+		rel = 0
+	}
+	loss = unitAlign * rel * e.role(t.Name) *
+		depthFactor(t.Name) * e.imatrixFactor(t.Name) *
+		lossScale(t.Elements)
+	confidence = 0.8
+	if weighted {
+		confidence = 0.9
+		if st, ok := e.stats(t.Name); ok {
+			confidence = math.Max(confidence, 0.6+0.2*math.Min(1, float64(st.Samples)/4096.0))
+		}
+	}
+	return loss, confidence, true
 }
 
 // heuristic is the uncalibrated analytic estimate; CalFeatures must call

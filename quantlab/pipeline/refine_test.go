@@ -14,6 +14,7 @@ import (
 	"quantlab/anchor"
 	"quantlab/core"
 	"quantlab/orchestrate"
+	"quantlab/state"
 	"quantlab/tensorbank"
 )
 
@@ -159,8 +160,11 @@ func TestRefineMeasuresInContextAndKeepsOnlyImprovements(t *testing.T) {
 			}
 			t.Error("accepted profile was scored, but not on the evaluation corpus")
 		}
-		if !(r0.ResolvedVal < r0.BaseValue) {
-			t.Errorf("accepted a non-improvement: %v vs %v", r0.ResolvedVal, r0.BaseValue)
+		if !(r0.ResolvedP95 < r0.BaseP95) {
+			t.Errorf("accepted a p95 non-improvement: %v vs %v", r0.ResolvedP95, r0.BaseP95)
+		}
+		if len(r0.Trials) != 3 {
+			t.Errorf("refinement evaluated %d solve trials, want 3", len(r0.Trials))
 		}
 		if e.Run.Manifest.TotalBytes > e.solveBudget() {
 			t.Errorf("refined manifest %d bytes over budget %d", e.Run.Manifest.TotalBytes, e.solveBudget())
@@ -332,7 +336,8 @@ func acceptedRefineState(t *testing.T, e *Engine, done bool) string {
 		t.Fatal(err)
 	}
 	st := &refineState{Version: refineStateVersion, Signature: sig, Measured: map[string]refineMeasure{},
-		Rounds: []refineRound{{BaseProfile: e.Run.BestProfileID, Lambdas: lambdas, DefaultScale: 1, Resolved: next.ID, Accepted: true}}}
+		Rounds: []refineRound{{BaseProfile: e.Run.BestProfileID, Lambdas: lambdas, DefaultScale: 1, Resolved: next.ID, Accepted: true, Complete: true,
+			Trials: []refineTrial{{Multiplier: 0.5, ProfileID: "unimproved"}, {Multiplier: 1, Lambdas: lambdas, DefaultScale: 1, ProfileID: next.ID, Eligible: true}}}}}
 	if done {
 		st.Done, st.Final = true, next.ID
 	}
@@ -400,5 +405,72 @@ func TestRefineResumeBetweenRoundsContinuesFromAccepted(t *testing.T) {
 	}
 	if e2.Run.BestProfileID != nextID {
 		t.Fatalf("best = %s, want the accepted re-solve %s", e2.Run.BestProfileID, nextID)
+	}
+}
+
+func TestRefineSignatureChangesWithCorpusContent(t *testing.T) {
+	_, e := refineFixture(t, true)
+	evalCfg, ok := e.refineEvalConfig()
+	if !ok {
+		t.Fatal("no search corpus")
+	}
+	solved := &solveArtifact{Profile: &core.Profile{ID: "profile"}}
+	sig1, err := e.refineSignature(solved, evalCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &refineState{Version: refineStateVersion, Signature: sig1,
+		Measured: map[string]refineMeasure{"cached": {MeanKLD: 1}}}
+	if err := e.writeJSON(e.refinePath(), st); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evalCfg.CorpusPath, []byte("replacement corpus bytes with a different length\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig2, err := e.refineSignature(solved, evalCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig1 == sig2 {
+		t.Fatal("same-path corpus content change did not change refine signature")
+	}
+	loaded := e.loadRefineState(sig2)
+	if _, ok := loaded.Measured["cached"]; ok {
+		t.Fatal("refine state survived a tuning-corpus content change")
+	}
+}
+
+func TestRefineSelectsP95WithMeanGuard(t *testing.T) {
+	e := &Engine{Run: &state.Run{Config: state.RunConfig{GatesOptOut: true}}}
+	base := refineMeasure{MeanKLD: 1, P95KLD: 10, HasP95: true}
+	trials := []refineTrial{
+		{ProfileID: "probe-objective-winner", Measure: refineMeasure{Value: 0.1, MeanKLD: 1.1, P95KLD: 8, HasP95: true}},
+		{ProfileID: "p95-winner", Measure: refineMeasure{Value: 9, MeanKLD: 0.9, P95KLD: 9, HasP95: true}},
+	}
+	for i := range trials {
+		trials[i].Eligible, _ = e.refineEligible(trials[i].Measure, base)
+	}
+	if got := selectRefineTrial(trials); got != 1 {
+		t.Fatalf("selected trial %d, want p95/mean-safe second trial", got)
+	}
+}
+
+func TestRefineSecondTrialWinsAndReconstructs(t *testing.T) {
+	first := map[string]float64{"attn_q": 1}
+	second := map[string]float64{"attn_q": 2}
+	rr := refineRound{Resolved: "second", Trials: []refineTrial{
+		{Multiplier: 0.5, Lambdas: first, DefaultScale: 1, ProfileID: "first", Eligible: false},
+		{Multiplier: 1, Lambdas: second, DefaultScale: 1, ProfileID: "second", Eligible: true,
+			Measure: refineMeasure{P95KLD: 1, MeanKLD: 0.5}},
+	}}
+	if got := selectRefineTrial(rr.Trials); got != 1 {
+		t.Fatalf("winner = %d, want second trial", got)
+	}
+	lambdas, def, err := rr.winningModel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def != 1 || lambdas["attn_q"] != 2 {
+		t.Fatalf("resume reconstructed lambdas=%v default=%v, want second trial", lambdas, def)
 	}
 }

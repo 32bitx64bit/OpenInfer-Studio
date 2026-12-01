@@ -50,6 +50,9 @@ func (e *Engine) weightPayloadSource() string {
 // imatrixPath is the imatrix GGUF aligned with the latest reconstruct
 // transform: reconstructed > folded > FTI > configured.
 func (e *Engine) imatrixPath() string {
+	if e.Extra.NoImatrix {
+		return ""
+	}
 	if p := e.Extra.ReconstructedImatrixPath; p != "" {
 		if _, err := os.Stat(p); err == nil {
 			return p

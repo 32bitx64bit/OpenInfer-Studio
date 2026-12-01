@@ -140,4 +140,19 @@ func TestSearchCorpusMustDifferFromFinalEvaluation(t *testing.T) {
 	if _, ok := e.searchCorpusPath(); ok {
 		t.Fatal("final evaluation corpus accepted as tuning holdout")
 	}
+
+	search := filepath.Join(dir, "search-copy.txt")
+	if err := os.WriteFile(search, []byte("holdout\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.Run.Config.SearchCorpus = search
+	if _, ok := e.searchCorpusPath(); ok {
+		t.Fatal("different path with equal evaluation content accepted as tuning holdout")
+	}
+	if got := e.probeEvalConfig().CorpusPath; got == eval {
+		t.Fatal("probe config fell back to final evaluation corpus")
+	}
+	if e.sensitivityEnabled() {
+		t.Fatal("sensitivity enabled without a disjoint search corpus")
+	}
 }

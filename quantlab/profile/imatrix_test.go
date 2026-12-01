@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"quantlab/core"
@@ -120,6 +121,15 @@ func writeKVUint32(w io.Writer, k string, v uint32) {
 
 func writeImatrixDat(t *testing.T, path string, entries map[string][]float32, ncall int32) {
 	t.Helper()
+	calls := make(map[string]int32, len(entries))
+	for name := range entries {
+		calls[name] = ncall
+	}
+	writeImatrixDatNcalls(t, path, entries, calls)
+}
+
+func writeImatrixDatNcalls(t *testing.T, path string, entries map[string][]float32, calls map[string]int32) {
+	t.Helper()
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +151,7 @@ func writeImatrixDat(t *testing.T, path string, entries map[string][]float32, nc
 		if _, err := f.Write([]byte(name)); err != nil {
 			t.Fatal(err)
 		}
-		if err := binary.Write(f, binary.LittleEndian, ncall); err != nil {
+		if err := binary.Write(f, binary.LittleEndian, calls[name]); err != nil {
 			t.Fatal(err)
 		}
 		if err := binary.Write(f, binary.LittleEndian, int32(len(vals))); err != nil {
@@ -211,14 +221,58 @@ func TestLoadImatrixDat(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := got["blk.0.attn_q.weight"]
-	if math.Abs(q.Mean-4) > 1e-6 {
-		t.Errorf("mean = %v, want 4", q.Mean)
+	if math.Abs(q.Mean-0.5) > 1e-6 {
+		t.Errorf("mean = %v, want 0.5", q.Mean)
 	}
-	if q.Max != 6 {
-		t.Errorf("max = %v, want 6", q.Max)
+	if q.Max != 0.75 {
+		t.Errorf("max = %v, want 0.75", q.Max)
+	}
+	for i, want := range []float32{0.25, 0.5, 0.75} {
+		if q.Values[i] != want {
+			t.Errorf("values[%d] = %v, want %v", i, q.Values[i], want)
+		}
 	}
 	if q.Samples != 8 {
 		t.Errorf("samples = %d, want ncall 8", q.Samples)
+	}
+}
+
+func TestLoadImatrixDatNormalizesEachNcall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "im.dat")
+	writeImatrixDatNcalls(t, path, map[string][]float32{
+		"blk.0.attn_q.weight": {2, 4, 6},
+		"blk.0.ffn_up.weight": {10, 20, 30},
+	}, map[string]int32{
+		"blk.0.attn_q.weight": 2,
+		"blk.0.ffn_up.weight": 10,
+	})
+	got, err := LoadImatrix(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, up := got["blk.0.attn_q.weight"], got["blk.0.ffn_up.weight"]
+	if q.Samples != 2 || up.Samples != 10 {
+		t.Fatalf("samples = %d, %d; want 2, 10", q.Samples, up.Samples)
+	}
+	if math.Abs(q.Mean-up.Mean) > 1e-6 || math.Abs(q.Mean-2) > 1e-6 {
+		t.Fatalf("normalized means = %v, %v; want 2, 2", q.Mean, up.Mean)
+	}
+	for i := range q.Values {
+		if math.Abs(float64(q.Values[i]-up.Values[i])) > 1e-6 {
+			t.Fatalf("normalized values differ at %d: %v vs %v", i, q.Values[i], up.Values[i])
+		}
+	}
+	est := NewFallbackEstimator(got)
+	if a, b := est.imatrixFactor("blk.0.attn_q.weight"), est.imatrixFactor("blk.0.ffn_up.weight"); math.Abs(a-b) > 1e-12 {
+		t.Fatalf("fallback importance factors = %v, %v; want equal", a, b)
+	}
+}
+
+func TestLoadImatrixDatRejectsNonpositiveNcall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "im.dat")
+	writeImatrixDat(t, path, map[string][]float32{"blk.0.attn_q.weight": {2, 4}}, 0)
+	if _, err := LoadImatrix(path); err == nil || !strings.Contains(err.Error(), "ncall") {
+		t.Fatalf("ncall=0 error = %v, want malformed ncall", err)
 	}
 }
 

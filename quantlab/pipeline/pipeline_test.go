@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -150,6 +152,51 @@ func writeGGUF(path string, tensors []gtensor) error {
 	return f.Close()
 }
 
+func fakeImatrixGGUF(t *testing.T, path string) {
+	t.Helper()
+	var tensors []gtensor
+	for _, tensor := range testTensors() {
+		if len(tensor.shape) == 2 {
+			tensors = append(tensors, gtensor{name: tensor.name + ".in_sum2", dt: core.DTypeF32, shape: []uint64{tensor.shape[0]}})
+		}
+	}
+	if err := writeGGUF(path, tensors); err != nil {
+		t.Fatal(err)
+	}
+	s, err := tensorbank.OpenSource(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := tensorbank.Parse(s)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	type span struct {
+		off   int64
+		elems uint64
+	}
+	var spans []span
+	for _, ti := range f.Tensors {
+		spans = append(spans, span{off: f.PayloadOffset(ti), elems: ti.Elements})
+	}
+	s.Close()
+	fh, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	for _, sp := range spans {
+		payload := make([]byte, 4*sp.elems)
+		for i := uint64(0); i < sp.elems; i++ {
+			binary.LittleEndian.PutUint32(payload[4*i:], math.Float32bits(1))
+		}
+		if _, err := fh.WriteAt(payload, sp.off); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // fakeQuantizeGGUF rewrites a GGUF storing every quantizable tensor in the
 // target dtype (zero payload for converted tensors), mimicking llama-quantize
 // output closely enough for streaming assembly.
@@ -288,14 +335,26 @@ const fakePerplexityHelp = `usage: fake-perplexity [options]
 version: fake-p1
 `
 
+type fakePPLCall struct {
+	model   string
+	logits  string
+	corpus  string
+	chunks  int
+	compare bool
+}
+
 type fakeRunner struct {
 	mu          sync.Mutex
 	t           *testing.T
 	quantRuns   int
 	pplRuns     int
+	imatrixRuns int
+	failImatrix bool
 	baselinePPL float64
 	candPPL     float64
 	candKLD     float64
+	// evaluatedTokens, when positive, adds an explicit evaluator token count.
+	evaluatedTokens int
 	// noP95 omits the p95 KLD line from candidate evaluations, simulating a
 	// tool that reports mean KLD only.
 	noP95 bool
@@ -313,6 +372,9 @@ type fakeRunner struct {
 	// GGUF handed to llama-perplexity (sensitivity probes assemble a
 	// different model per role); ok=false falls back to candKLD.
 	kldForModel func(path string) (float64, bool)
+	// kldForEval additionally distinguishes short and extended probes.
+	kldForEval func(path string, chunks int) (float64, bool)
+	pplCalls   []fakePPLCall
 	// evaluated records every model path handed to a KLD evaluation.
 	evaluated []string
 	// quantTypes records the target type of every llama-quantize run.
@@ -355,9 +417,29 @@ func (f *fakeRunner) Run(ctx context.Context, iv orchestrate.Invocation) (orches
 			fakeQuantizeGGUF(f.t, in, out, dtype, pure)
 		}
 		return orchestrate.Result{Stdout: "fake quantize ok\n"}, nil
+	case orchestrate.ToolLlamaImatrix:
+		f.imatrixRuns++
+		if f.failImatrix {
+			return orchestrate.Result{ExitCode: 1, Stderr: "injected imatrix failure"}, nil
+		}
+		out := ""
+		for i := 0; i+1 < len(iv.Argv); i++ {
+			if iv.Argv[i] == "-o" {
+				out = iv.Argv[i+1]
+				break
+			}
+		}
+		if out == "" {
+			return orchestrate.Result{}, fmt.Errorf("fake imatrix: missing -o")
+		}
+		fakeImatrixGGUF(f.t, out)
+		return orchestrate.Result{Stdout: "fake imatrix ok\n"}, nil
 	case orchestrate.ToolPerplexity:
 		model, logits, compare := parsePerplexityArgv(iv.Argv)
-		_ = model
+		chunks := perplexityChunks(iv.Argv)
+		f.pplCalls = append(f.pplCalls, fakePPLCall{
+			model: model, logits: logits, corpus: perplexityCorpus(iv.Argv), chunks: chunks, compare: compare,
+		})
 		f.pplRuns++
 		f.lastPPLArgv = append([]string(nil), iv.Argv...)
 		f.corpora = append(f.corpora, perplexityCorpus(iv.Argv))
@@ -372,7 +454,11 @@ func (f *fakeRunner) Run(ctx context.Context, iv orchestrate.Invocation) (orches
 				return orchestrate.Result{Stdout: fmt.Sprintf("Final estimate: PPL = %.4f +/- 0.1000\n", f.candPPL)}, nil
 			}
 			kld := f.candKLD
-			if f.kldForModel != nil {
+			if f.kldForEval != nil {
+				if v, ok := f.kldForEval(model, chunks); ok {
+					kld = v
+				}
+			} else if f.kldForModel != nil {
 				if v, ok := f.kldForModel(model); ok {
 					kld = v
 				}
@@ -381,12 +467,19 @@ func (f *fakeRunner) Run(ctx context.Context, iv orchestrate.Invocation) (orches
 			if !f.noP95 {
 				out += fmt.Sprintf("p95 KLD: %.6f\n", 2*kld)
 			}
+			if f.evaluatedTokens > 0 {
+				out += fmt.Sprintf("Evaluated tokens: %d\n", f.evaluatedTokens)
+			}
 			return orchestrate.Result{Stdout: out}, nil
 		}
 		if err := os.WriteFile(logits, []byte("fake logits"), 0o644); err != nil {
 			return orchestrate.Result{}, err
 		}
-		return orchestrate.Result{Stdout: fmt.Sprintf("Final estimate: PPL = %.4f +/- 0.1000\n", f.baselinePPL)}, nil
+		out := fmt.Sprintf("Final estimate: PPL = %.4f +/- 0.1000\n", f.baselinePPL)
+		if f.evaluatedTokens > 0 {
+			out += fmt.Sprintf("Evaluated tokens: %d\n", f.evaluatedTokens)
+		}
+		return orchestrate.Result{Stdout: out}, nil
 	}
 	return orchestrate.Result{}, fmt.Errorf("fake runner: unknown tool %q", iv.Tool)
 }
@@ -457,6 +550,16 @@ func perplexityCorpus(argv []string) string {
 		}
 	}
 	return ""
+}
+
+func perplexityChunks(argv []string) int {
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "-chunks" || argv[i] == "--chunks" {
+			n, _ := strconv.Atoi(argv[i+1])
+			return n
+		}
+	}
+	return 0
 }
 
 // --- shared test fixtures -----------------------------------------------------
@@ -1146,6 +1249,7 @@ func TestEmitGateSplitReported(t *testing.T) {
 	f := newFixture(t, 150000)
 	f.runner.candKLD = 0.15 // mean 0.15, p95 0.30
 	r := f.plan("split", "mean-kld=0.5,p95-kld=0.2")
+	r.Config.GatesReportOnly = true
 	if err := f.engine(r).Resume(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1174,6 +1278,7 @@ func TestEmitMissingP95FailsClosed(t *testing.T) {
 	f := newFixture(t, 150000)
 	f.runner.noP95 = true
 	r := f.plan("nop95", "mean-kld=0.5,p95-kld=0.2")
+	r.Config.GatesReportOnly = true
 	if err := f.engine(r).Resume(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1274,6 +1379,103 @@ func TestEmitNoGatesConfigured(t *testing.T) {
 	}
 	if !rep.GatesPass || len(rep.Gates) != 0 {
 		t.Fatalf("gates = %+v pass=%v", rep.Gates, rep.GatesPass)
+	}
+}
+
+func hasIQCandidate(candidates []core.DType) bool {
+	for _, d := range candidates {
+		if d.RequiresImatrix() {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStandalonePipelineGeneratesAndResumesImatrix(t *testing.T) {
+	f := newFixture(t, 150000)
+	r := f.planEffort("auto-imatrix", "fast", func(o *PlanOptions) { o.LlamaImatrix = f.src })
+	e := f.engine(r)
+	e.StageLimit = 1
+	if err := e.Resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.runner.imatrixRuns != 1 || r.Config.ImatrixPath == "" {
+		t.Fatalf("generation runs/path = %d/%q, want 1/nonempty", f.runner.imatrixRuns, r.Config.ImatrixPath)
+	}
+	if !hasIQCandidate(e.candidateDTypes()) {
+		t.Fatal("generated imatrix did not expose IQ candidates")
+	}
+	store := state.Store{Dir: f.stateDir}
+	resumed, err := store.Load("auto-imatrix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e = f.rawEngine(resumed)
+	e.StageLimit = 2 // anchor and solve
+	if err := e.Resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.runner.imatrixRuns != 1 {
+		t.Fatalf("resume regenerated imatrix %d times", f.runner.imatrixRuns)
+	}
+	if resumed.Manifest == nil {
+		t.Fatal("solve did not consume the generated-imatrix run")
+	}
+}
+
+func TestStandalonePipelineExplicitImatrixWins(t *testing.T) {
+	f := newFixture(t, 150000)
+	explicit := filepath.Join(f.dir, "explicit-imatrix.gguf")
+	fakeImatrixGGUF(t, explicit)
+	r := f.planEffort("explicit-imatrix", "fast", func(o *PlanOptions) {
+		o.LlamaImatrix = f.src
+		o.ImatrixFile = explicit
+	})
+	e := f.engine(r)
+	if err := e.ensureImatrix(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.runner.imatrixRuns != 0 || e.imatrixPath() != explicit {
+		t.Fatalf("explicit imatrix was replaced: runs=%d path=%q", f.runner.imatrixRuns, e.imatrixPath())
+	}
+	if !hasIQCandidate(e.candidateDTypes()) {
+		t.Fatal("explicit imatrix did not expose IQ candidates")
+	}
+}
+
+func TestStandalonePipelineImatrixOptOutAndFailureExcludeIQ(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		optOut      bool
+		fail        bool
+		wantWarning string
+	}{
+		{name: "opt-out", optOut: true, wantWarning: "disabled by -no-imatrix"},
+		{name: "generation-failure", fail: true, wantWarning: "generation failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, 150000)
+			f.runner.failImatrix = test.fail
+			r := f.planEffort("imatrix-"+test.name, "fast", func(o *PlanOptions) {
+				o.LlamaImatrix = f.src
+				o.NoImatrix = test.optOut
+			})
+			var out bytes.Buffer
+			e := f.engine(r)
+			e.Out = &out
+			if err := e.ensureImatrix(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if e.imatrixPath() != "" || hasIQCandidate(e.candidateDTypes()) {
+				t.Fatalf("IQ exposed without a usable imatrix: path=%q candidates=%v", e.imatrixPath(), e.candidateDTypes())
+			}
+			if test.optOut && f.runner.imatrixRuns != 0 {
+				t.Fatal("opt-out invoked llama-imatrix")
+			}
+			if !strings.Contains(out.String(), test.wantWarning) {
+				t.Errorf("warning lacks %q: %s", test.wantWarning, out.String())
+			}
+		})
 	}
 }
 

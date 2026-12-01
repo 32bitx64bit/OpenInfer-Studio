@@ -23,17 +23,17 @@ usage:
   quantlab plan    -src <model.gguf> -state-dir <dir> -calibration-dir <dir>
                    -quantize <bin> -perplexity <bin>
                    [-out <dir>] [-work <dir>] [-budget-bytes <n> | -target-bpw <f>]
-                   [-imatrix <bin>] [-imatrix-file <file>]
+                   [-imatrix <bin>] [-imatrix-file <file>] [-no-imatrix]
                    [-threads <n>] [-ctx <n>] [-chunks <n>]
                    [-effort fast|profiled|deep]
-                   [-gates mean-kld=<f>[,p95-kld=<f>] | -gates none]
+                   [-gates mean-kld=<f>[,p95-kld=<f>] | -gates none] [-gates-report-only]
                    [-run <id>] [-dry-run]
                    [-scale-fold] [-no-scale-fold] [-hadamard] [-no-hadamard]
                    [-csk] [-no-csk] [-fti] [-no-fti] [-probe-kld] [-no-probe-kld]
                    [-sensitivity] [-no-sensitivity]
-                   [-legacy-exact-table] [-no-depth-probes] [-no-depth-split]
+                   [-legacy-exact-table] [-hard-anchor-floors] [-no-depth-probes] [-no-depth-split]
                    [-no-two-rung] [-no-priced-pins] [-no-embed-row-floor]
-                   [-no-tail-probe] [-no-refine]
+                   [-no-tail-probe] [-no-refine] [-legacy-refine-gain]
   quantlab resume  -state-dir <dir> -run <id> [-stage-limit <n>] [-dry-run]
   quantlab status  -state-dir <dir> -run <id>
 `
@@ -76,11 +76,13 @@ func cmdPlan(args []string, stdout io.Writer) error {
 	perplexity := fs.String("perplexity", "", "llama-perplexity binary path")
 	imatrixBin := fs.String("imatrix", "", "llama-imatrix binary path")
 	imatrixFile := fs.String("imatrix-file", "", "precomputed importance matrix file")
+	noImatrix := fs.Bool("no-imatrix", false, "disable automatic importance-matrix generation and IQ dtypes")
 	calibrationDir := fs.String("calibration-dir", "", "corpus directory: existing manifest+corpora, or .txt sources to build from")
 	threads := fs.Int("threads", 0, "worker threads (default 4)")
 	ctxSize := fs.Int("ctx", 0, "evaluation context size (default 2048)")
 	chunks := fs.Int("chunks", 0, "evaluation chunk limit (default: effort preset; explicit 0 = unlimited)")
 	gatesSpec := fs.String("gates", "", "quality gates: mean-kld=<f>,p95-kld=<f>, or 'none' to opt out (default: scaled to -target-bpw; Q5 0.15/1.0 when unset)")
+	gatesReportOnly := fs.Bool("gates-report-only", false, "report failed quality gates but publish anyway (legacy behavior)")
 	effort := fs.String("effort", "", "effort preset: fast, profiled (default), or deep")
 	noExact := fs.Bool("no-exact", false, "disable the solve-time exact loss table")
 	scaleFold := fs.Bool("scale-fold", false, "force AWQ-style scale folding")
@@ -96,6 +98,7 @@ func cmdPlan(args []string, stdout io.Writer) error {
 	sensitivity := fs.Bool("sensitivity", false, "force per-role KLD sensitivity probes for the solver (default-on for profiled/deep)")
 	noSensitivity := fs.Bool("no-sensitivity", false, "disable sensitivity probes (solver falls back to heuristic role priors)")
 	legacyExact := fs.Bool("legacy-exact-table", false, "force the Go exact-loss table instead of measuring with llama-quantize (A/B testing)")
+	hardAnchorFloors := fs.Bool("hard-anchor-floors", false, "restore legacy hard automatic embedding/output/router floors")
 	noDepthProbes := fs.Bool("no-depth-probes", false, "disable depth-bucket sensitivity probes")
 	noDepthSplit := fs.Bool("no-depth-split", false, "probe each depth bucket once instead of separately for attention/SSM and FFN")
 	noTwoRung := fs.Bool("no-two-rung", false, "keep the single-rung sensitivity model (no second probe rung near the target)")
@@ -103,6 +106,7 @@ func cmdPlan(args []string, stdout io.Writer) error {
 	noEmbedRowFloor := fs.Bool("no-embed-row-floor", false, "keep the fixed token-embedding floor instead of the per-row vocabulary check")
 	noTailProbe := fs.Bool("no-tail-probe", false, "score sensitivity probes on mean KLD only (no p99 tail term)")
 	noRefine := fs.Bool("no-refine", false, "skip in-context refinement rounds in the search stage")
+	legacyRefineGain := fs.Bool("legacy-refine-gain", false, "require the legacy 1% p95 improvement before accepting refinement")
 	runID := fs.String("run", "", "run id (default: run-<unixtime>)")
 	dryRun := fs.Bool("dry-run", false, "validate and plan without writing artifacts")
 	if err := fs.Parse(args); err != nil {
@@ -133,12 +137,14 @@ func cmdPlan(args []string, stdout io.Writer) error {
 		LlamaPerplexity:   *perplexity,
 		LlamaImatrix:      *imatrixBin,
 		ImatrixFile:       *imatrixFile,
+		NoImatrix:         *noImatrix,
 		CalibrationDir:    *calibrationDir,
 		Threads:           *threads,
 		CtxSize:           *ctxSize,
 		Chunks:            *chunks,
 		Gates:             gates,
 		GatesOptOut:       gatesOptOut,
+		GatesReportOnly:   *gatesReportOnly,
 		Effort:            *effort,
 		ChunksSet:         setFlags["chunks"],
 		RunID:             *runID,
@@ -159,6 +165,7 @@ func cmdPlan(args []string, stdout io.Writer) error {
 		Sensitivity:       *sensitivity,
 		NoSensitivity:     *noSensitivity,
 		LegacyExactTable:  *legacyExact,
+		HardAnchorFloors:  *hardAnchorFloors,
 		NoDepthProbes:     *noDepthProbes,
 		NoDepthSplit:      *noDepthSplit,
 		NoTwoRung:         *noTwoRung,
@@ -166,6 +173,7 @@ func cmdPlan(args []string, stdout io.Writer) error {
 		NoEmbedRowFloor:   *noEmbedRowFloor,
 		NoTailProbe:       *noTailProbe,
 		NoRefine:          *noRefine,
+		LegacyRefineGain:  *legacyRefineGain,
 	})
 	return err
 }

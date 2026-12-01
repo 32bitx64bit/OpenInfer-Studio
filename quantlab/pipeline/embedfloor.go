@@ -57,7 +57,11 @@ func (e *Engine) embedRowFloorEnabled() bool {
 // deriveAnchors is the run's anchor set: the bpw policy, with the untied
 // token-embedding floor relaxed by the per-row check when enabled.
 func (e *Engine) deriveAnchors(bank *core.TensorBank) (*anchor.Set, error) {
-	set, err := anchor.Derive(bank, nil, anchor.PolicyForBPW(e.Run.Config.TargetBPW))
+	policy := anchor.PolicyForBPW(e.Run.Config.TargetBPW)
+	if e.Extra.HardAnchorFloors {
+		policy = anchor.LegacyPolicyForBPW(e.Run.Config.TargetBPW)
+	}
+	set, err := anchor.Derive(bank, nil, policy)
 	if err != nil {
 		return nil, err
 	}

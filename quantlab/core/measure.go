@@ -45,20 +45,31 @@ const (
 // Provenance records exactly how a measurement was produced, so results are
 // auditable and comparable across resumed runs.
 type Provenance struct {
-	Tool           string    `json:"tool"`        // e.g. "llama-perplexity"
-	ToolVersion    string    `json:"toolVersion"` // binary-reported version string
-	BinarySHA256   string    `json:"binarySHA256,omitempty"`
-	ProducerSHA256 string    `json:"producerSHA256,omitempty"` // quantizer binary identity
-	RunID          string    `json:"runID"`
-	SourceSHA      string    `json:"sourceSHA,omitempty"`  // evaluated run source/payload identity
-	CorpusSHA      string    `json:"corpusSHA,omitempty"`  // eval corpus digest
-	ImatrixSHA     string    `json:"imatrixSHA,omitempty"` // imatrix digest, when used
-	EvalContext    int       `json:"evalContext,omitempty"`
-	EvalChunks     int       `json:"evalChunks,omitempty"`
-	EvalThreads    int       `json:"evalThreads,omitempty"`
-	EvalNGPULayers int       `json:"evalNGPULayers"`
-	EvalSeed       int64     `json:"evalSeed,omitempty"`
-	EvalConfigured bool      `json:"evalConfigured,omitempty"`
+	Tool           string `json:"tool"`        // e.g. "llama-perplexity"
+	ToolVersion    string `json:"toolVersion"` // binary-reported version string
+	BinarySHA256   string `json:"binarySHA256,omitempty"`
+	ProducerSHA256 string `json:"producerSHA256,omitempty"` // quantizer binary identity
+	RunID          string `json:"runID"`
+	SourceSHA      string `json:"sourceSHA,omitempty"`  // evaluated run source/payload identity
+	CorpusSHA      string `json:"corpusSHA,omitempty"`  // eval corpus digest
+	ImatrixSHA     string `json:"imatrixSHA,omitempty"` // imatrix digest, when used
+	EvalContext    int    `json:"evalContext,omitempty"`
+	EvalChunks     int    `json:"evalChunks,omitempty"`
+	EvalThreads    int    `json:"evalThreads,omitempty"`
+	EvalNGPULayers int    `json:"evalNGPULayers"`
+	EvalSeed       int64  `json:"evalSeed,omitempty"`
+	EvalConfigured bool   `json:"evalConfigured,omitempty"`
+	// EvaluatedTokens is recorded only when the evaluator explicitly reports
+	// it; HasEvaluatedTokens distinguishes a real zero from an unavailable count.
+	EvaluatedTokens    uint64 `json:"evaluatedTokens,omitempty"`
+	HasEvaluatedTokens bool   `json:"hasEvaluatedTokens,omitempty"`
+	// FinalValidation marks the independent Deep emit-time pass.
+	FinalValidation   bool `json:"finalValidation,omitempty"`
+	IndependentCorpus bool `json:"independentCorpus,omitempty"`
+	// NonIndependent marks a gate measurement that reused the evaluation
+	// corpus because Deep had no disjoint final holdout. Such a measurement
+	// is still publishable; it just cannot be called independent validation.
+	NonIndependent bool      `json:"nonIndependent,omitempty"`
 	MeasuredAt     time.Time `json:"measuredAt"`
 }
 

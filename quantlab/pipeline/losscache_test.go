@@ -22,7 +22,7 @@ func TestIngestSearchLossCacheNoopEmpty(t *testing.T) {
 	}
 }
 
-func TestIngestAndLoadLossCacheSidecar(t *testing.T) {
+func TestSearchHistoryDoesNotWriteAbsoluteLossCache(t *testing.T) {
 	work := t.TempDir()
 	storeDir := t.TempDir()
 	bank := &core.TensorBank{
@@ -53,24 +53,17 @@ func TestIngestAndLoadLossCacheSidecar(t *testing.T) {
 	}
 	workPath := filepath.Join(work, "loss-cache.json")
 	sidePath := filepath.Join(storeDir, "run1.loss-cache.json")
-	if _, err := os.Stat(workPath); err != nil {
-		t.Fatalf("workDir cache missing: %v", err)
+	if _, err := os.Stat(workPath); !os.IsNotExist(err) {
+		t.Fatalf("relative search history wrote workDir absolute cache: %v", err)
 	}
-	if _, err := os.Stat(sidePath); err != nil {
-		t.Fatalf("store sidecar missing: %v", err)
+	if _, err := os.Stat(sidePath); !os.IsNotExist(err) {
+		t.Fatalf("relative search history wrote store absolute cache: %v", err)
 	}
-	// Simulate scratch cleanup: only sidecar remains.
-	os.Remove(workPath)
-	got := e.loadLossCache()
-	if got == nil {
-		t.Fatal("sidecar not loaded after workDir cleanup")
+	if e.lossCache == nil || len(e.lossCache.Entries) != 0 {
+		t.Fatalf("search history populated absolute losses: %+v", e.lossCache)
 	}
-	cl, ok := got.Get("blk.0.attn_v.weight", core.DTypeQ4_K_T)
-	if !ok || cl.Prov == nil || cl.Prov.Tool != "kld-search" {
-		t.Fatalf("sidecar entry: %+v ok=%v", cl, ok)
-	}
-	if cl.Confidence < 0.6 || cl.Confidence > 0.8 {
-		t.Fatalf("confidence %v", cl.Confidence)
+	if got := e.loadLossCache(); got != nil {
+		t.Fatalf("search-only history loaded an absolute cache: %+v", got)
 	}
 }
 

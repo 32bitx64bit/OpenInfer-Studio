@@ -810,6 +810,31 @@ Same top: 97.5432%
 	}
 }
 
+func TestParseEvalMetricsEvaluatedTokens(t *testing.T) {
+	for _, line := range []string{"Evaluated tokens: 1234", "tokens_evaluated = 1234 tokens"} {
+		m, err := ParseEvalMetrics("Final estimate: PPL = 6.0 +/- 0.1\n" + line + "\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.HasEvaluatedTokens || m.EvaluatedTokens != 1234 {
+			t.Errorf("%q parsed tokens = %+v", line, m)
+		}
+	}
+	for _, output := range []string{
+		"Final estimate: PPL = 6.0 +/- 0.1\n",
+		"Final estimate: PPL = 6.0 +/- 0.1\nEvaluated tokens: nope\n",
+		"Final estimate: PPL = 6.0 +/- 0.1\nperplexity: 8 chunks, n_ctx=512\n",
+	} {
+		m, err := ParseEvalMetrics(output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.HasEvaluatedTokens {
+			t.Errorf("unavailable/malformed count inferred from %q: %+v", output, m)
+		}
+	}
+}
+
 func TestRunProvenance(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tool")

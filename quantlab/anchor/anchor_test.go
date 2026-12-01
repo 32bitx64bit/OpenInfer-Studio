@@ -38,11 +38,16 @@ func TestNormsStructurallyPreservedNoFloor(t *testing.T) {
 	if !s.Preserved(weird) {
 		t.Error("2D norm-pattern tensor not preserved")
 	}
-	if f, ok := s.Floor("token_embd.weight"); !ok || f != core.DTypeQ6_K {
-		t.Errorf("embedding floor = %v,%v want Q6_K", f, ok)
+	if f, ok := s.Floor("token_embd.weight"); ok {
+		t.Errorf("embedding hard floor = %v; default must be soft", f)
 	}
-	if f, ok := s.Floor("output.weight"); !ok || f != core.DTypeQ6_K {
-		t.Errorf("output head floor = %v,%v want Q6_K", f, ok)
+	if f, ok := s.Floor("output.weight"); ok {
+		t.Errorf("output head hard floor = %v; default must be soft", f)
+	}
+	embd, _ := testBank().Find("token_embd.weight")
+	output, _ := testBank().Find("output.weight")
+	if s.PriorLoss(embd, core.DTypeQ4_K_T) <= 0 || s.PriorLoss(output, core.DTypeQ4_K_T) <= 0 {
+		t.Error("automatic embedding/output floors must remain as soft priors")
 	}
 	if _, ok := s.Floor("blk.0.attn_q.weight"); ok {
 		t.Error("attention received a hard floor; must be a soft prior")
@@ -113,30 +118,30 @@ func TestOnlyExplicitAndCalibrationAreHard(t *testing.T) {
 	if f, ok := s.Floor("blk.0.attn_q.weight"); !ok || f != core.DTypeQ8_0 {
 		t.Errorf("calibration floor = %v,%v", f, ok)
 	}
-	// User-supplied embedding-kind anchors are demoted to priors; only the
-	// policy embedding floor applies.
-	if f, ok := s.Floor("token_embd.weight"); !ok || f != core.DTypeQ6_K {
-		t.Errorf("embedding floor = %v,%v want policy Q6_K", f, ok)
+	// User-supplied embedding-kind anchors and automatic policy floors are
+	// priors by default; explicit and calibration anchors above stay hard.
+	if f, ok := s.Floor("token_embd.weight"); ok {
+		t.Errorf("embedding floor = %v,%v; want soft policy", f, ok)
 	}
 }
 
 func TestEmbeddingFloorEasesAtLowBPW(t *testing.T) {
 	bank := testBank()
-	s, err := Derive(bank, nil, PolicyForBPW(3.5))
+	s, err := Derive(bank, nil, LegacyPolicyForBPW(3.5))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f, ok := s.Floor("token_embd.weight"); !ok || f != core.DTypeQ4_K_T {
 		t.Errorf("3.5 bpw embedding floor = %v,%v want Q4_K", f, ok)
 	}
-	s, err = Derive(bank, nil, PolicyForBPW(2.0))
+	s, err = Derive(bank, nil, LegacyPolicyForBPW(2.0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f, ok := s.Floor("token_embd.weight"); !ok || f != core.DTypeQ3_K {
 		t.Errorf("2.0 bpw embedding floor = %v,%v want Q3_K", f, ok)
 	}
-	s, err = Derive(bank, nil, PolicyForBPW(5.0))
+	s, err = Derive(bank, nil, LegacyPolicyForBPW(5.0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,21 +152,21 @@ func TestEmbeddingFloorEasesAtLowBPW(t *testing.T) {
 
 func TestOutputHeadFloorEasesAtLowBPW(t *testing.T) {
 	bank := testBank()
-	s, err := Derive(bank, nil, PolicyForBPW(3.5))
+	s, err := Derive(bank, nil, LegacyPolicyForBPW(3.5))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f, ok := s.Floor("output.weight"); !ok || f != core.DTypeQ5_K_T {
 		t.Errorf("3.5 bpw output floor = %v,%v want Q5_K", f, ok)
 	}
-	s, err = Derive(bank, nil, PolicyForBPW(2.0))
+	s, err = Derive(bank, nil, LegacyPolicyForBPW(2.0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f, ok := s.Floor("output.weight"); !ok || f != core.DTypeQ4_K_T {
 		t.Errorf("2.0 bpw output floor = %v,%v want Q4_K", f, ok)
 	}
-	s, err = Derive(bank, nil, PolicyForBPW(5.0))
+	s, err = Derive(bank, nil, LegacyPolicyForBPW(5.0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,11 +323,14 @@ func TestDeriveLayoutNativeSSMVsAttn(t *testing.T) {
 	if !s.Preserved(mystery) {
 		t.Error("unknown tensor must fail closed (not silently quantized)")
 	}
-	if f, ok := s.Floor("blk.0.ffn_gate_inp.weight"); !ok || f != core.DTypeQ5_K_T {
-		t.Errorf("moe router floor = %v,%v, want Q5_K", f, ok)
+	if f, ok := s.Floor("blk.0.ffn_gate_inp.weight"); ok {
+		t.Errorf("moe router hard floor = %v; default must be soft", f)
+	}
+	if s.PriorLoss(router, core.DTypeQ4_K_T) <= 0 {
+		t.Error("moe router automatic floor did not become a soft prior")
 	}
 	if s.Preserved(router) {
-		t.Error("quantizable moe router should be floored, not preserved")
+		t.Error("quantizable moe router should be priced, not preserved")
 	}
 	if _, ok := s.Floor("blk.1.attn_q.weight"); ok {
 		t.Error("attn_q received a hard floor; must be a soft prior")
@@ -335,6 +343,29 @@ func TestDeriveLayoutNativeSSMVsAttn(t *testing.T) {
 func TestDeriveRejectsInvalidRouterFloor(t *testing.T) {
 	if _, err := Derive(testBank(), nil, Policy{RouterFloor: "NOPE"}); err == nil {
 		t.Fatal("invalid router floor accepted")
+	}
+}
+
+func TestLegacyPolicyRestoresRouterHardFloor(t *testing.T) {
+	bank := &core.TensorBank{ModelID: "router", Tensors: []core.TensorDesc{{
+		Name: "blk.0.ffn_gate_inp.weight", DType: core.DTypeF16,
+		Shape: []uint64{256, 8}, Elements: 2048, Length: 4096,
+	}}}
+	legacy, err := Derive(bank, nil, LegacyPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if floor, ok := legacy.Floor(bank.Tensors[0].Name); !ok || floor != core.DTypeQ5_K_T {
+		t.Fatalf("legacy router floor = %s, %v; want Q5_K", floor, ok)
+	}
+	soft, err := Derive(bank, []core.Anchor{{
+		Kind: core.AnchorRouter, Name: bank.Tensors[0].Name, MinDType: core.DTypeQ6_K,
+	}}, Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if floor, ok := soft.Floor(bank.Tensors[0].Name); !ok || floor != core.DTypeQ6_K {
+		t.Fatalf("explicit router anchor = %s, %v; want hard Q6_K", floor, ok)
 	}
 }
 
@@ -499,14 +530,14 @@ func TestTiedEmbeddingGetsOutputFloor(t *testing.T) {
 	bank := testBank()
 	// Drop output.weight (index 1); token_embd is then the tied lm_head.
 	bank.Tensors = append(bank.Tensors[:1:1], bank.Tensors[2:]...)
-	s, err := Derive(bank, nil, PolicyForBPW(2.2))
+	s, err := Derive(bank, nil, LegacyPolicyForBPW(2.2))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f, ok := s.Floor("token_embd.weight"); !ok || f != core.DTypeQ4_K_T {
 		t.Errorf("tied embedding floor at 2.2 bpw = %v,%v want Q4_K (not Q3_K)", f, ok)
 	}
-	s, err = Derive(bank, nil, PolicyForBPW(3.5))
+	s, err = Derive(bank, nil, LegacyPolicyForBPW(3.5))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +546,7 @@ func TestTiedEmbeddingGetsOutputFloor(t *testing.T) {
 	}
 	// With a separate output head the embedding keeps its own floor.
 	full := testBank()
-	s, err = Derive(full, nil, PolicyForBPW(2.2))
+	s, err = Derive(full, nil, LegacyPolicyForBPW(2.2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +563,7 @@ func TestRelaxEmbeddingFloorOnlyMovesUntiedEmbedding(t *testing.T) {
 		{Name: "token_embd.weight", DType: core.DTypeF16, Shape: []uint64{256, 64}, Elements: 16384},
 		{Name: "output.weight", DType: core.DTypeF16, Shape: []uint64{256, 64}, Elements: 16384},
 	}}
-	set, err := Derive(bank, nil, PolicyForBPW(5.0))
+	set, err := Derive(bank, nil, LegacyPolicyForBPW(5.0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +582,7 @@ func TestRelaxEmbeddingFloorOnlyMovesUntiedEmbedding(t *testing.T) {
 	}
 	// Tied table: the floor is the output head's and stays put.
 	tied := &core.TensorBank{ModelID: "m", Tensors: bank.Tensors[:1]}
-	ts, err := Derive(tied, nil, PolicyForBPW(5.0))
+	ts, err := Derive(tied, nil, LegacyPolicyForBPW(5.0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,7 +625,7 @@ func gemma3nBank() *core.TensorBank {
 
 func TestDeriveGemma3nPerLayerEmbeddings(t *testing.T) {
 	bank := gemma3nBank()
-	set, err := Derive(bank, nil, PolicyForBPW(3.5))
+	set, err := Derive(bank, nil, LegacyPolicyForBPW(3.5))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +684,7 @@ func TestDeriveUntiedModelKeepsPerLayerFloorSeparate(t *testing.T) {
 	bank.Tensors = append(bank.Tensors, core.TensorDesc{
 		Name: "output.weight", DType: core.DTypeF16, Shape: []uint64{512, 4096}, Elements: 512 * 4096, Length: 512 * 4096 * 2,
 	})
-	set, err := Derive(bank, nil, PolicyForBPW(3.5))
+	set, err := Derive(bank, nil, LegacyPolicyForBPW(3.5))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +699,7 @@ func TestDeriveUntiedModelKeepsPerLayerFloorSeparate(t *testing.T) {
 	}
 }
 
-func TestSoftEmbeddingPriorSkipsPerLayerTable(t *testing.T) {
+func TestSoftEmbeddingPriorIncludesPerLayerTable(t *testing.T) {
 	bank := gemma3nBank()
 	set, err := Derive(bank, nil, PolicyForBPW(0))
 	if err != nil {
@@ -678,10 +709,15 @@ func TestSoftEmbeddingPriorSkipsPerLayerTable(t *testing.T) {
 	for _, td := range bank.Tensors {
 		byName[td.Name] = td
 	}
+	for _, name := range []string{"token_embd.weight", "per_layer_token_embd.weight"} {
+		if floor, ok := set.Floor(name); ok {
+			t.Errorf("%s automatic floor = %s; tied/per-layer defaults must be soft", name, floor)
+		}
+	}
 	if p := set.PriorLoss(byName["token_embd.weight"], core.DTypeQ3_K); p <= 0 {
 		t.Errorf("token_embd soft prior = %v, want a Q6_K preference", p)
 	}
-	if p := set.PriorLoss(byName["per_layer_token_embd.weight"], core.DTypeQ3_K); p != 0 {
-		t.Errorf("per-layer table soft prior = %v, want none (floor only)", p)
+	if p := set.PriorLoss(byName["per_layer_token_embd.weight"], core.DTypeQ3_K); p <= 0 {
+		t.Errorf("per-layer table soft prior = %v, want converted embedding floor", p)
 	}
 }

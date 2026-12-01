@@ -3,13 +3,17 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"quantlab/core"
+	"quantlab/orchestrate"
 	"quantlab/state"
 )
 
@@ -324,10 +328,13 @@ func TestGateDefaultsFromEffort(t *testing.T) {
 	f := newFixture(t, 150000)
 	f.runner.candKLD = 0.2 // mean 0.2 > 0.15 default, p95 0.4 <= 1.0
 	r := f.plan("gatedef", "")
-	if err := f.engine(r).Resume(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := f.engine(r).Resume(context.Background()); err == nil {
+		t.Fatal("failed default gate published the model")
 	}
 	rep := f.readReport("gatedef")
+	if _, err := os.Stat(filepath.Join(f.outDir, "tiny-gatedef.gguf")); !os.IsNotExist(err) {
+		t.Fatalf("failed gate emitted a model: %v", err)
+	}
 	if rep.GatesConfigured != 2 {
 		t.Fatalf("gatesConfigured = %d, want 2 (effort defaults)", rep.GatesConfigured)
 	}
@@ -403,12 +410,125 @@ func TestDeepFinalValidation(t *testing.T) {
 	}
 }
 
-// TestDeepFinalValidationGateFailure: a candidate breaching the default
-// gates is still published; the report records GatesPass=false.
+func TestDeepFinalValidationUsesIndependentCorpusDespitePreloadedEval(t *testing.T) {
+	f := newFixture(t, 150000)
+	var docs strings.Builder
+	for i := 0; i < 80; i++ {
+		fmt.Fprintf(&docs, "unique record %d with enough independent validation text.\n\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(f.calibDir, "docs.txt"), []byte(docs.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := f.planEffort("deep-independent", "deep", nil)
+	finalCorpus := filepath.Join(filepath.Dir(r.Config.EvalCorpus), "final.txt")
+	if _, err := os.Stat(finalCorpus); os.IsNotExist(err) {
+		// Pre-fix planning never reserved a fourth corpus. Supplying it here
+		// isolates the regression to finalValidation's reuse/skip behavior.
+		if err := os.WriteFile(finalCorpus, []byte("independent final-only validation record\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := f.engine(r)
+	e.StageLimit = 5 // preload ordinary evaluation KLD, p95 and PPL
+	if err := e.Resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	caps, err := e.caps(context.Background(), orchestrate.ToolPerplexity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCfg := func(corpus string) orchestrate.EvalConfig {
+		return orchestrate.EvalConfig{CorpusPath: corpus, CtxSize: r.Config.CtxSize,
+			Chunks: e.Extra.Chunks, Threads: r.Config.Threads, NGPULayers: -1}
+	}
+	if _, ok := e.measurementForEval(e.Run.BestProfileID, core.MetricKLD, newCfg(r.Config.EvalCorpus), caps); !ok {
+		t.Fatal("fixture did not preload ordinary candidate KLD")
+	}
+	before := len(f.runner.pplCalls)
+	model := e.Run.Artifacts[core.StageQuantize]
+	if err := e.finalValidation(context.Background(), model); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.runner.pplCalls[before:]
+	if len(calls) != 2 || calls[0].compare || !calls[1].compare {
+		t.Fatalf("fresh final baseline/candidate calls = %+v, want two", calls)
+	}
+	for _, call := range calls {
+		if call.corpus != finalCorpus {
+			t.Errorf("final validation used corpus %s, want %s", call.corpus, finalCorpus)
+		}
+	}
+	finalLogits := filepath.Join(r.Config.WorkDir, "baseline-logits-final.bin")
+	if calls[0].logits != finalLogits+".partial" || calls[1].logits != finalLogits {
+		t.Errorf("final calls did not use separate logits: %+v", calls)
+	}
+	finalCfg := newCfg(finalCorpus)
+	finalID := finalValidationID(e.Run.BestProfileID)
+	for _, tc := range []struct {
+		profile string
+		metric  core.MetricKind
+	}{{"baseline-final", core.MetricPerplexity}, {finalID, core.MetricPerplexity}, {finalID, core.MetricKLD}, {finalID, core.MetricP95KLD}} {
+		if _, ok := e.measurementForEval(tc.profile, tc.metric, finalCfg, caps); !ok {
+			t.Errorf("missing fresh final %s/%s", tc.profile, tc.metric)
+		}
+	}
+	runs := f.runner.pplRuns
+	if err := e.finalValidation(context.Background(), model); err != nil {
+		t.Fatal(err)
+	}
+	if f.runner.pplRuns != runs {
+		t.Fatal("valid completion marker did not make final validation resumable")
+	}
+}
+
+func TestDeepMissingFinalP95BlocksWithoutCompletionMarker(t *testing.T) {
+	f := newFixture(t, 150000)
+	var docs strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&docs, "independent record %d for final gate validation.\n\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(f.calibDir, "docs.txt"), []byte(docs.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.runner.noP95 = true
+	r := f.planEffort("deep-no-p95", "deep", nil)
+	e := f.engine(r)
+	if err := e.Resume(context.Background()); err == nil {
+		t.Fatal("missing final p95 gate measurement published the model")
+	}
+	if rep := f.readReport("deep-no-p95"); rep.GatesPass {
+		t.Fatal("missing final p95 passed gates")
+	}
+	if _, err := os.Stat(e.finalValidationMarkerPath()); !os.IsNotExist(err) {
+		t.Fatalf("partial final pass has a completion marker: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.outDir, "tiny-deep-no-p95.gguf")); !os.IsNotExist(err) {
+		t.Fatalf("missing final p95 emitted a model: %v", err)
+	}
+}
+
+func TestEvaluatedTokenCountsReachBaselineAndCandidateProvenance(t *testing.T) {
+	f := newFixture(t, 150000)
+	f.runner.evaluatedTokens = 4321
+	r := f.planEffort("token-count", "fast", nil)
+	e := f.engine(r)
+	if err := e.Resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, profileID := range []string{"baseline", e.Run.BestProfileID} {
+		m, ok := e.measurement(profileID, core.MetricPerplexity)
+		if !ok || !m.Prov.HasEvaluatedTokens || m.Prov.EvaluatedTokens != 4321 {
+			t.Errorf("%s perplexity provenance = %+v, present=%v", profileID, m.Prov, ok)
+		}
+	}
+}
+
+// TestDeepFinalValidationGateFailure: explicit report-only policy retains the
+// legacy behavior; the report records GatesPass=false and the model publishes.
 func TestDeepFinalValidationGateFailure(t *testing.T) {
 	f := newFixture(t, 150000)
 	f.runner.candKLD = 0.2 // mean 0.2 > 0.15 default gate
-	r := f.planEffort("deepfail", "deep", nil)
+	r := f.planEffort("deepfail", "deep", func(o *PlanOptions) { o.GatesReportOnly = true })
 	if err := f.engine(r).Resume(context.Background()); err != nil {
 		t.Fatalf("deep validation must still emit: %v", err)
 	}
@@ -420,6 +540,214 @@ func TestDeepFinalValidationGateFailure(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(f.outDir, name)); statErr != nil {
 			t.Errorf("%s missing after failed validation: %v", name, statErr)
 		}
+	}
+}
+
+// deepIndependenceConfig decodes the plan-time independence flags through JSON
+// so the assertions also fail (rather than fail to compile) on pre-fix state.
+type deepIndependenceConfig struct {
+	FinalCorpus         string `json:"finalCorpus"`
+	NonIndependent      bool   `json:"finalCorpusNonIndependent"`
+	IndependenceWarning string `json:"finalCorpusWarning"`
+}
+
+func decodeDeepIndependenceConfig(t *testing.T, r *state.Run) deepIndependenceConfig {
+	t.Helper()
+	data, err := json.Marshal(r.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg deepIndependenceConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+type deepIndependenceReport struct {
+	GatesPass                     bool `json:"gatesPass"`
+	FinalValidationNonIndependent bool `json:"finalValidationNonIndependent"`
+	Gates                         []struct {
+		Metric         string `json:"metric"`
+		NonIndependent bool   `json:"nonIndependent"`
+	} `json:"gates"`
+}
+
+func readDeepIndependenceReport(t *testing.T, f *fixture, runID string) deepIndependenceReport {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.outDir, "tiny-"+runID+".report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep deepIndependenceReport
+	if err := json.Unmarshal(data, &rep); err != nil {
+		t.Fatal(err)
+	}
+	return rep
+}
+
+// planEffortCaptured plans with stdout captured so warning text is assertable.
+func (f *fixture) planEffortCaptured(runID, effort string) (*state.Run, string) {
+	f.t.Helper()
+	var out bytes.Buffer
+	r, err := Plan(PlanOptions{
+		SourcePath:      f.src,
+		StateDir:        f.stateDir,
+		OutputDir:       f.outDir,
+		CalibrationDir:  f.calibDir,
+		LlamaQuantize:   f.src,
+		LlamaPerplexity: f.src,
+		BudgetBytes:     f.budget,
+		Threads:         2,
+		CtxSize:         512,
+		Effort:          effort,
+		RunID:           runID,
+		Now:             time.Now(),
+		Stdout:          &out,
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r, out.String()
+}
+
+// TestDeepPlanWarnsWhenFinalHoldoutUnavailable covers F1: a Deep plan that
+// cannot reserve a disjoint final corpus must name the cause, flag the run and
+// its gate measurements non-independent, and still publish normally.
+func TestDeepPlanWarnsWhenFinalHoldoutUnavailable(t *testing.T) {
+	t.Run("insufficient unique records", func(t *testing.T) {
+		f := newFixture(t, 150000) // 3 split records: too few for final+eval
+		r, stdout := f.planEffortCaptured("deep-small", "deep")
+		cfg := decodeDeepIndependenceConfig(t, r)
+		if cfg.FinalCorpus != "" {
+			t.Fatalf("final corpus = %q, want empty", cfg.FinalCorpus)
+		}
+		if !cfg.NonIndependent {
+			t.Fatal("plan did not flag final validation as non-independent")
+		}
+		if !strings.Contains(stdout, "insufficient unique records") {
+			t.Fatalf("plan warning did not name the cause:\n%s", stdout)
+		}
+		if !strings.Contains(cfg.IndependenceWarning, "insufficient unique records") {
+			t.Fatalf("stored warning = %q", cfg.IndependenceWarning)
+		}
+
+		e := f.engine(r)
+		if err := e.Resume(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		rep := readDeepIndependenceReport(t, f, "deep-small")
+		if !rep.FinalValidationNonIndependent {
+			t.Fatal("report did not flag final validation as non-independent")
+		}
+		if !rep.GatesPass {
+			t.Fatalf("non-independent measurement blocked publication: %+v", rep.Gates)
+		}
+		for _, gr := range rep.Gates {
+			if gr.Metric == string(core.MetricWorstDomainKLD) {
+				continue
+			}
+			if !gr.NonIndependent {
+				t.Errorf("gate %s not flagged non-independent", gr.Metric)
+			}
+		}
+		caps, err := e.caps(context.Background(), orchestrate.ToolPerplexity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, ok := e.gateMeasurement(core.MetricKLD, caps)
+		if !ok {
+			t.Fatal("gate measurement missing")
+		}
+		provJSON, err := json.Marshal(m.Prov)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prov struct {
+			NonIndependent bool `json:"nonIndependent"`
+		}
+		if err := json.Unmarshal(provJSON, &prov); err != nil {
+			t.Fatal(err)
+		}
+		if !prov.NonIndependent {
+			t.Fatal("gate measurement provenance not flagged non-independent")
+		}
+		if _, err := os.Stat(filepath.Join(f.outDir, "tiny-deep-small.gguf")); err != nil {
+			t.Fatalf("non-independent gate fallback blocked publication: %v", err)
+		}
+	})
+
+	t.Run("manifest without final.txt", func(t *testing.T) {
+		f := newFixture(t, 150000)
+		if err := os.Remove(filepath.Join(f.calibDir, "docs.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.calibDir, "calibration.txt"),
+			[]byte("calibration-only record for the manifest path"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.calibDir, "evaluation.txt"),
+			[]byte("evaluation-only record for the manifest path"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.calibDir, "manifest.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r, stdout := f.planEffortCaptured("deep-nofinal", "deep")
+		cfg := decodeDeepIndependenceConfig(t, r)
+		if cfg.FinalCorpus != "" {
+			t.Fatalf("final corpus = %q, want empty", cfg.FinalCorpus)
+		}
+		if !cfg.NonIndependent {
+			t.Fatal("plan did not flag missing final.txt as non-independent")
+		}
+		if !strings.Contains(stdout, "final.txt") {
+			t.Fatalf("plan warning did not name final.txt:\n%s", stdout)
+		}
+
+		e := f.engine(r)
+		if err := e.Resume(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		rep := readDeepIndependenceReport(t, f, "deep-nofinal")
+		if !rep.FinalValidationNonIndependent {
+			t.Fatal("report did not flag missing final.txt as non-independent")
+		}
+		for _, gr := range rep.Gates {
+			if gr.Metric == string(core.MetricWorstDomainKLD) {
+				continue
+			}
+			if !gr.NonIndependent {
+				t.Errorf("gate %s not flagged non-independent", gr.Metric)
+			}
+		}
+	})
+}
+
+// TestDeepPlanKeepsIndependentFinalCorpusWhenRecordsAllow guards the other
+// half of F1: enough unique records must still reserve the final holdout.
+func TestDeepPlanKeepsIndependentFinalCorpusWhenRecordsAllow(t *testing.T) {
+	f := newFixture(t, 150000)
+	var docs strings.Builder
+	for i := 0; i < 80; i++ {
+		fmt.Fprintf(&docs, "unique record %d with enough independent validation text.\n\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(f.calibDir, "docs.txt"), []byte(docs.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, stdout := f.planEffortCaptured("deep-independent-plan", "deep")
+	cfg := decodeDeepIndependenceConfig(t, r)
+	if cfg.FinalCorpus == "" {
+		t.Fatalf("final corpus not reserved:\n%s", stdout)
+	}
+	if cfg.NonIndependent {
+		t.Fatalf("independent plan flagged non-independent: %q", cfg.IndependenceWarning)
+	}
+	if strings.Contains(stdout, "deep validation") {
+		t.Fatalf("independent plan warned:\n%s", stdout)
+	}
+	if _, err := os.Stat(cfg.FinalCorpus); err != nil {
+		t.Fatalf("planned final corpus missing: %v", err)
 	}
 }
 
@@ -537,7 +865,7 @@ func TestQ3DefaultGatesAcceptTypicalDivergence(t *testing.T) {
 func TestQ3DefaultGatesRejectBrokenDivergence(t *testing.T) {
 	f := newFixture(t, 150000)
 	f.runner.candKLD = 3.3 // sensitivity-probe dump, not a finished Q3
-	r := f.planEffort("q3bad", "fast", func(o *PlanOptions) { o.TargetBPW = 3.5 })
+	r := f.planEffort("q3bad", "fast", func(o *PlanOptions) { o.TargetBPW = 3.5; o.GatesReportOnly = true })
 	if err := f.engine(r).Resume(context.Background()); err != nil {
 		t.Fatal(err)
 	}
