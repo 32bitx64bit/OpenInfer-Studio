@@ -45,6 +45,9 @@
         <file>qml/dialogs/LoadConfigDialog.qml</file>
         <file>qml/dialogs/FailureDialog.qml</file>
         <file>qml/dialogs/OnboardingDialog.qml</file>
+        <file>qml/dialogs/McpServerDialog.qml</file>
+        <file>qml/dialogs/McpImportDialog.qml</file>
+        <file>qml/dialogs/McpLogsDialog.qml</file>
         <file>qml/pages/ChatPage.qml</file>
         <file>qml/pages/DiscoverPage.qml</file>
         <file>qml/pages/LibraryPage.qml</file>

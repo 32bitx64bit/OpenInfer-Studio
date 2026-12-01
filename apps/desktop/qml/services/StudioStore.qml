@@ -24,6 +24,28 @@ Item {
     property var settings: ({})
     property var serverStatus: ({ "running": false, "config": null, "clients": [] })
     property var appStatus: null
+    property var toolsCatalog: ({
+        "config": {
+            "enabled": false, "approval_mode": "ask", "allowed_roots": [],
+            "command_timeout_sec": 30, "max_iterations": 10, "builtins": {}
+        },
+        "builtin_groups": [],
+        "active_tools": [],
+        "pending_approvals": []
+    })
+    property var mcpServers: []
+
+    readonly property bool toolsEnabled: !!(store.toolsCatalog && store.toolsCatalog.config && store.toolsCatalog.config.enabled)
+    readonly property var activeTools: (store.toolsCatalog && store.toolsCatalog.active_tools) ? store.toolsCatalog.active_tools : []
+    readonly property int activeToolCount: store.activeTools.length
+    readonly property int connectedMcpCount: {
+        var n = 0
+        var list = store.mcpServers || []
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].state === "connected") n++
+        }
+        return n
+    }
 
     // Live telemetry maps (keyed by id)
     property var liveDownloadProgress: ({})
@@ -231,6 +253,8 @@ Item {
         refreshQuantJobs()
         refreshWorkflowRuns()
         refreshSettings()
+        refreshTools()
+        refreshMCPServers()
         refreshHardware(false)
         refreshServerStatus()
         api.get("/api/v1/status", function(st, data) {
@@ -349,6 +373,33 @@ Item {
         if (!api) return
         api.get("/api/v1/server", function(st, data) {
             if (st === 200 && data) store.serverStatus = data
+        })
+    }
+
+    function refreshTools() {
+        if (!api) return
+        api.get("/api/v1/tools", function(st, data) {
+            if (st === 200 && data) store.toolsCatalog = data
+        })
+    }
+
+    function refreshMCPServers() {
+        if (!api) return
+        api.get("/api/v1/mcp/servers", function(st, data) {
+            if (st === 200 && data) store.mcpServers = data.servers || []
+        })
+    }
+
+    function updateToolsConfig(patch, cb) {
+        if (!api) return
+        api.put("/api/v1/tools/config", patch, function(st, data) {
+            if (st === 200 && data) {
+                store.toolsCatalog = data
+                store.refreshSettings()
+            } else if (st >= 400) {
+                store.toast((data && (data.detail || data.error)) || "Failed to update tool settings", "error")
+            }
+            if (cb) cb(st, data)
         })
     }
 
@@ -493,6 +544,16 @@ Item {
             case "workflow.run_started":
             case "workflow.run_finished":
                 store.refreshWorkflowRuns()
+                break
+            case "mcp.server_state":
+                store.refreshMCPServers()
+                store.refreshTools()
+                if (payload.state === "error" && payload.error) {
+                    store.toast("MCP " + (payload.name || "server") + ": " + payload.error, "error")
+                }
+                break
+            case "tools.updated":
+                store.refreshTools()
                 break
             }
         }

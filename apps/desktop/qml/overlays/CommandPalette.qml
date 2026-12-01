@@ -15,6 +15,7 @@ Popup {
     signal openQuantize(string modelId)
     signal openActivity()
     signal openSettings()
+    signal openToolsSettings()
 
     modal: true
     focus: true
@@ -65,6 +66,7 @@ Popup {
         // Global actions
         add("Open Activity Queue", "Downloads, quantization jobs & workflow runs", "Drawer", "activity", function() { root.openActivity() })
         add("Open Settings", "Appearance, hardware, HF token, directories", "Settings", "settings", function() { root.openSettings() })
+        add("Configure Chat Tools & MCP Servers", "Built-in system tools, approval policy, stdio/HTTP MCP servers", "Tools", "tools", function() { root.openToolsSettings() })
         add("Rescan Model Library", "Refresh local GGUF & diffusion metadata", "Action", "refresh", function() { if (root.store) root.store.scanModels() })
 
         // Models
