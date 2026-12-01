@@ -225,6 +225,14 @@ func decodeSettings(w http.ResponseWriter, r *http.Request) (instances.LoadSetti
 		writeErr(w, 400, "draft_min out of range", nil)
 		return s, false
 	}
+	if s.LoopCount < 0 || s.LoopCount > 64 {
+		writeErr(w, 400, "loop_count out of range", nil)
+		return s, false
+	}
+	if s.EarlyExitThresh < 0 || s.EarlyExitThresh > 1 {
+		writeErr(w, 400, "early_exit_threshold out of range", nil)
+		return s, false
+	}
 	if s.DraftModel != "" {
 		if !filepath.IsAbs(s.DraftModel) {
 			writeErr(w, 400, "draft_model must be an absolute path", nil)
@@ -376,26 +384,27 @@ func (h *handlers) estimateLoad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var meta struct {
-		BlockCount            uint32   `json:"block_count"`
-		HeadCountKV           uint32   `json:"head_count_kv"`
-		HeadCountKVLayers     []uint32 `json:"head_count_kv_layers"`
-		HeadDim               uint32   `json:"head_dim"`
-		ValueDim              uint32   `json:"value_dim"`
-		HeadDimSWA            uint32   `json:"head_dim_swa"`
-		ValueDimSWA           uint32   `json:"value_dim_swa"`
-		SlidingWindow         uint32   `json:"sliding_window"`
-		SlidingWindowPattern  []bool   `json:"sliding_window_pattern"`
-		SharedKVLayers        uint32   `json:"shared_kv_layers"`
-		FullAttentionInterval uint32   `json:"full_attention_interval"`
-		SSMStateSize          uint32   `json:"ssm_state_size"`
-		SSMInnerSize          uint32   `json:"ssm_inner_size"`
-		EmbeddingLength       uint32   `json:"embedding_length"`
-		HasVision             bool     `json:"has_vision"`
-		HasAudio              bool     `json:"has_audio"`
+		BlockCount            uint32         `json:"block_count"`
+		HeadCountKV           uint32         `json:"head_count_kv"`
+		HeadCountKVLayers     []uint32       `json:"head_count_kv_layers"`
+		HeadDim               uint32         `json:"head_dim"`
+		ValueDim              uint32         `json:"value_dim"`
+		HeadDimSWA            uint32         `json:"head_dim_swa"`
+		ValueDimSWA           uint32         `json:"value_dim_swa"`
+		SlidingWindow         uint32         `json:"sliding_window"`
+		SlidingWindowPattern  []bool         `json:"sliding_window_pattern"`
+		SharedKVLayers        uint32         `json:"shared_kv_layers"`
+		FullAttentionInterval uint32         `json:"full_attention_interval"`
+		SSMStateSize          uint32         `json:"ssm_state_size"`
+		SSMInnerSize          uint32         `json:"ssm_inner_size"`
+		EmbeddingLength       uint32         `json:"embedding_length"`
+		HasVision             bool           `json:"has_vision"`
+		HasAudio              bool           `json:"has_audio"`
+		Loop                  *gguf.LoopInfo `json:"loop"`
 	}
 	_ = json.Unmarshal(m.Metadata, &meta)
 	// Prefer a live GGUF header parse for architecture/KV fields. Library
-	// metadata_json can lag behind parser improvements (SWA, hybrid, etc.).
+	// metadata_json can lag behind parser improvements (SWA, hybrid, looped, etc.).
 	if md, err := gguf.ParseFile(m.PrimaryPath); err == nil {
 		if md.BlockCount > 0 {
 			meta.BlockCount = md.BlockCount
@@ -422,6 +431,9 @@ func (h *handlers) estimateLoad(w http.ResponseWriter, r *http.Request) {
 		meta.SSMInnerSize = md.SSMInnerSize
 		if md.Embedding > 0 {
 			meta.EmbeddingLength = md.Embedding
+		}
+		if md.Loop != nil {
+			meta.Loop = md.Loop
 		}
 	}
 
@@ -462,6 +474,15 @@ func (h *handlers) estimateLoad(w http.ResponseWriter, r *http.Request) {
 			offloaded = 999 // full-offload sentinel when layer count unknown
 		}
 	}
+	var loopStart, loopEnd, loopCount uint32
+	if meta.Loop != nil && meta.Loop.IsLooped {
+		loopStart = meta.Loop.CoreStart
+		loopEnd = meta.Loop.CoreEnd
+		loopCount = meta.Loop.LoopCount
+	}
+	if s.LoopCount > 0 && loopCount > 0 {
+		loopCount = uint32(s.LoopCount)
+	}
 	est := instances.EstimateMemory(instances.EstimateInput{
 		Weights: m.SizeBytes - proj, DraftWeights: draftWeights, Projector: proj,
 		Layers: meta.BlockCount, KVHeads: meta.HeadCountKV,
@@ -472,7 +493,8 @@ func (h *handlers) estimateLoad(w http.ResponseWriter, r *http.Request) {
 		SharedKVLayers: meta.SharedKVLayers, FullAttentionInterval: meta.FullAttentionInterval,
 		SSMStateSize: meta.SSMStateSize, SSMInnerSize: meta.SSMInnerSize,
 		EmbeddingLength: meta.EmbeddingLength,
-		Ctx:             s.ContextLength, ModelContext: m.ContextLength,
+		LoopStart:       loopStart, LoopEnd: loopEnd, LoopCount: loopCount,
+		Ctx: s.ContextLength, ModelContext: m.ContextLength,
 		CacheK: s.CacheTypeK, CacheV: s.CacheTypeV,
 		Slots: s.Parallel, BatchSize: s.BatchSize, UBatchSize: s.UBatchSize,
 		GPUOffload: offload, OffloadedLayers: offloaded,

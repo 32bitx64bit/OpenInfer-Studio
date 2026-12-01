@@ -444,3 +444,36 @@ func ModalityLabel(mods []string) string {
 		return ""
 	}
 }
+
+// DetectLooped identifies looped / recurrent-depth transformer repositories
+// (such as Inkling 2 Mini / inkling2_loop or ByteDance Ouro LoopLMs) so
+// Discover can badge them and warn about minimum llama.cpp builds.
+func DetectLooped(repoID string, tags []string, filePaths []string) string {
+	lowerID := strings.ToLower(repoID)
+	for _, t := range tags {
+		lt := strings.ToLower(strings.TrimSpace(t))
+		if lt == "inkling2_loop" || lt == "inkling2-loop" {
+			return "inkling2_loop"
+		}
+		if lt == "ouro" || lt == "looplm" || lt == "looped-transformer" {
+			return "ouro"
+		}
+	}
+	if strings.Contains(lowerID, "inkling-2") || strings.Contains(lowerID, "inkling2") {
+		return "inkling2_loop"
+	}
+	if containsToken(lowerID, "ouro") && (strings.Contains(lowerID, "1.4b") || strings.Contains(lowerID, "2.6b") ||
+		strings.Contains(lowerID, "thinking") || strings.Contains(lowerID, "loop")) {
+		return "ouro"
+	}
+	if containsToken(lowerID, "looplm") || strings.Contains(lowerID, "ringloop") {
+		return "looped"
+	}
+	for _, p := range filePaths {
+		base := strings.ToLower(filepath.Base(p))
+		if strings.Contains(base, "inkling-2") || strings.Contains(base, "inkling2") {
+			return "inkling2_loop"
+		}
+	}
+	return ""
+}

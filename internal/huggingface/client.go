@@ -135,6 +135,7 @@ type SearchResult struct {
 	Draft       string    `json:"draft,omitempty"`      // "" | dflash | eagle3 | dspark | mtp-draft | draft
 	Embedding   string    `json:"embedding,omitempty"`  // "" | "embedding" | "reranker"
 	Diffusion   string    `json:"diffusion,omitempty"`  // "" | "image" | "video" | "both"
+	Looped      string    `json:"looped,omitempty"`     // "" | "inkling2_loop" | "ouro" | "looped"
 }
 
 // hfModel mirrors the /api/models payload fields we use.
@@ -422,6 +423,7 @@ func resultOf(m hfModel) (SearchResult, []string) {
 		Draft:      DetectDraftSidecar(m.ID, m.Tags, files),
 		Embedding:  DetectEmbedding(m.ID, m.PipelineTag, m.Tags, files),
 		Diffusion:  DetectDiffusion(m.ID, m.PipelineTag, m.Tags, files),
+		Looped:     DetectLooped(m.ID, m.Tags, files),
 	}, files
 }
 

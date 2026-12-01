@@ -182,6 +182,7 @@ type Model struct {
 	LastResult    string          `json:"last_result"`
 	Files         []string        `json:"files"` // all shards + projector
 	Modality      string          `json:"modality"`
+	UISummary     *UISummary      `json:"ui_summary,omitempty"`
 	CreatedAt     string          `json:"created_at"`
 }
 
@@ -1014,6 +1015,7 @@ func (l *Library) List() ([]Model, error) {
 	for i := range out {
 		fs, _ := l.filesOf(out[i].ID)
 		out[i].Files = fs
+		out[i].UISummary = ComputeUISummary(out[i])
 	}
 	return out, nil
 }

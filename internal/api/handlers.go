@@ -158,6 +158,7 @@ func (h *handlers) hfRepo(w http.ResponseWriter, r *http.Request) {
 		"draft":            huggingface.DetectDraftSidecar(info.ID, info.Tags, filePaths),
 		"embedding":        huggingface.DetectEmbedding(info.ID, info.PipelineTag, info.Tags, filePaths),
 		"diffusion":        huggingface.DetectDiffusion(info.ID, info.PipelineTag, info.Tags, filePaths),
+		"looped":           huggingface.DetectLooped(info.ID, info.Tags, filePaths),
 		"diffusion_groups": huggingface.GroupDiffusionFiles(info.Files),
 		"plan":             huggingface.BuildPlan(info),
 		"download_base":    h.d.Layout.Models,

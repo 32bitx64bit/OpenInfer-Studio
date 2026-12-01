@@ -73,7 +73,7 @@ Events: `download.progress` (bytes, speed, ETA), `download.state_changed`.
 
 | Method & path | Purpose |
 |---|---|
-| GET `/models` | all models (favorites first) |
+| GET `/models` | all models (favorites first), including backend-computed `ui_summary` (`kind`, `badges`, `is_looped`, `loop`, `min_runtime_build`, `can_chat`, `is_image_gen`) |
 | POST `/models/scan` | rescan registered directories |
 | POST `/models/import` | `{"path": "/…/file.gguf"}` copy into managed `models/local--…/files/` (plus same-dir shards/mmproj), then scan |
 | GET `/models/{id}` | model + presets + live instance |
@@ -89,7 +89,7 @@ Events: `library.scanned`, `library.model_imported`, `library.model_updated` (`i
 | Method & path | Purpose |
 |---|---|
 | POST `/models/{id}/preview` | resolved command, resolutions, warnings — nothing started |
-| POST `/models/{id}/estimate` | projected memory: weights, draft, mmproj, KV, compute, media, overhead; independent `gpu_bytes`/`cpu_bytes` vs `gpu_budget_bytes`/`cpu_budget_bytes` (`fits_gpu`/`fits_cpu`/`fits`); `offload_fraction` for custom layer offload; `budget_kind` is `VRAM+RAM`, `VRAM`, `RAM`, or `unified RAM` |
+| POST `/models/{id}/estimate` | projected memory: weights, draft, mmproj, KV (loop-aware: expands `[loop.start, loop.end)` by `loop.count` and returns `physical_layers`, `effective_kv_layers`, `loop_kv_bytes`), compute, media, overhead; independent `gpu_bytes`/`cpu_bytes` vs `gpu_budget_bytes`/`cpu_budget_bytes` (`fits_gpu`/`fits_cpu`/`fits`); `offload_fraction` for custom layer offload; `budget_kind` is `VRAM+RAM`, `VRAM`, `RAM`, or `unified RAM` |
 | GET `/models/{id}/draft-candidates[?filter=0\|1]` | draft picker list; filter on (default / `load.filter_incompatible_drafts`) returns only speculative sidecars (mtp-/gemma4-assistant/eagle3-/dflash-/dspark-); filter off returns all other library models |
 | POST `/models/{id}/load` | start (LoadSettings JSON; all fields optional). Speculative: `draft_model`, `draft_max`, `draft_min`, `spec_type`. Embedders: `embedding` (bool; auto-true for detected embedders), `pooling` (`none\|mean\|cls\|last\|rank`; empty = model default; rerankers prefer `rank`). Emits `--embedding` / `--pooling` when the runtime advertises them. Block-diffusion models (`is_diffusion`, e.g. DiffusionGemma) launch `llama-diffusion-gemma-visual-server` beside the runtime with an OpenAI-compatible shim instead of `llama-server`. Muse Glimmer (`muse-glimmer`, including text-only OID quants): auto `--jinja` and `--chat-template-kwargs {"reasoning_strength":"low"}` so thought splits into `reasoning_content` and the answer can stream before `max_tokens` is spent. Override with `jinja` / `chat_template_kwargs`. Chat templates that can keep prior-turn reasoning (`metadata.reasoning.can_preserve`: `preserve_thinking` / `preserve_reasoning` / `clear_thinking`) default `reasoning_preserve` on (`--reasoning-preserve`; older runtimes get the equivalent `chat_template_kwargs`). Override with `reasoning_preserve`. Expert/perf: `threads_batch`, `cont_batching`, `cache_reuse`, `prio`, `poll`, `numa`, `fit`, `kv_offload`, `op_offload`, `kv_unified`, `swa_full`, `cpu_moe`, `n_cpu_moe`, `main_gpu`, `device`, `split_mode`, `tensor_split`, `no_warmup`, `raw_args` |
 | POST `/models/{id}/unload[?force=1]` | graceful / forced stop |
@@ -106,7 +106,7 @@ Events: `instance.state_changed`, `instance.updated`, `instance.activity`,
 
 | Method & path | Purpose |
 |---|---|
-| GET `/runtimes` | installed builds + capabilities + pinning |
+| GET `/runtimes` | installed builds + `build_number` + `supports_looped` (b12600+) + capabilities + pinning |
 | GET `/runtimes/releases[?backend=]` | official releases with scored asset matches |
 | POST `/runtimes/install` | `{tag, asset, backend}` — async, progress via events |
 | POST `/runtimes/import` | `{path}` custom llama-server executable or archive (`.zip` / `.tar.gz` / `.tgz`) |
