@@ -403,14 +403,29 @@ func writePreparedCalibration(dir, text, arch, tmpl string, split bool) ([]prepa
 }
 
 func writeCalibrationPartitions(dir string, family chatFamily, corpus calibrationCorpus) (string, error) {
-	for _, p := range []struct {
+	return writeCalibrationPartitionsMode(dir, family, corpus, false)
+}
+
+func writeCalibrationPartitionsMode(dir string, family chatFamily, corpus calibrationCorpus, quantlabRecords bool) (string, error) {
+	separator := "\n\n"
+	if quantlabRecords {
+		separator = quantlabRecordSeparator
+	}
+	partitions := []struct {
 		name    string
 		records []calibrationRecord
 	}{
 		{name: string(partitionSearch), records: corpus.Search},
 		{name: string(partitionValidation), records: corpus.Validation},
-	} {
-		text := wrapCalibration(family, renderCalibrationRecords(p.records))
+	}
+	if len(corpus.Final) > 0 {
+		partitions = append(partitions, struct {
+			name    string
+			records []calibrationRecord
+		}{name: string(partitionFinal), records: corpus.Final})
+	}
+	for _, p := range partitions {
+		text := wrapCalibration(family, renderCalibrationRecordsSeparated(p.records, separator))
 		if strings.TrimSpace(text) == "" {
 			return "", fmt.Errorf("%s calibration partition is empty", p.name)
 		}
@@ -429,7 +444,7 @@ func writeCalibrationPartitions(dir string, family chatFamily, corpus calibratio
 		}
 		sort.Strings(domains)
 		for _, domain := range domains {
-			domainText := wrapCalibration(family, renderCalibrationRecords(byDomain[domain]))
+			domainText := wrapCalibration(family, renderCalibrationRecordsSeparated(byDomain[domain], separator))
 			if strings.TrimSpace(domainText) == "" {
 				continue
 			}
@@ -442,12 +457,13 @@ func writeCalibrationPartitions(dir string, family chatFamily, corpus calibratio
 
 	manifest := calibrationProvenance{
 		Version:   1,
-		Partition: "generated records use fnv1a32(record_id) mod 10: 0-7 calibration, 8 search, 9 validation; short domain holdouts may reassign extra unused calibration records of the same domain without duplication; project seed records are pinned to calibration",
+		Partition: "generated records use fnv1a32(record_id) mod 10: 0-7 calibration, 8 search, 9 validation; Deep deterministically reserves alternating validation records for final; short domain holdouts may reassign extra unused calibration records of the same domain without duplication; project seed records are pinned to calibration",
 	}
-	all := make([]calibrationRecord, 0, len(corpus.Calibration)+len(corpus.Search)+len(corpus.Validation))
+	all := make([]calibrationRecord, 0, len(corpus.Calibration)+len(corpus.Search)+len(corpus.Validation)+len(corpus.Final))
 	all = append(all, corpus.Calibration...)
 	all = append(all, corpus.Search...)
 	all = append(all, corpus.Validation...)
+	all = append(all, corpus.Final...)
 	for _, r := range all {
 		sum := sha256.Sum256([]byte(strings.TrimSpace(r.Text)))
 		manifest.Records = append(manifest.Records, calibrationRecordSource{
@@ -514,14 +530,23 @@ func (m *Manager) prepareJobCalibration(j *Job, src *models.Model, calPath strin
 	dir := filepath.Join(m.layout.QuantJobs, j.ID, "calibration")
 	family := detectChatFamily(arch, tmpl)
 	if split {
-		// Write the interleaved mixed file as the imatrix input. Domain
-		// buckets concatenated in prose/facts/code order would clump one
-		// domain for a long run. Holdouts still come from the corpus.
-		files, err := writePreparedCalibration(dir, raw, arch, tmpl, false)
+		corpus := bundledCalibrationCorpus()
+		calibrationText := raw
+		quantlabRecords := usesQuantlab(j.Request)
+		if quantlabRecords && resolveAdaptiveEffort(j.Request) == "deep" {
+			ensureFinalValidationPartition(&corpus)
+		}
+		if quantlabRecords {
+			// all.txt must not contain the search/validation records consumed
+			// by Quantlab tuning and evaluation. Explicit record boundaries keep
+			// blank lines inside code records unambiguous to disjointness checks.
+			calibrationText = renderCalibrationRecordsSeparated(corpus.Calibration, quantlabRecordSeparator)
+		}
+		files, err := writePreparedCalibration(dir, calibrationText, arch, tmpl, false)
 		if err != nil {
 			return nil, err
 		}
-		provenancePath, err := writeCalibrationPartitions(dir, family, bundledCalibrationCorpus())
+		provenancePath, err := writeCalibrationPartitionsMode(dir, family, corpus, quantlabRecords)
 		if err != nil {
 			return nil, err
 		}
@@ -536,12 +561,15 @@ func (m *Manager) prepareJobCalibration(j *Job, src *models.Model, calPath strin
 		if err != nil {
 			return nil, err
 		}
-		calibrationText := renderCalibrationRecords(corpus.Calibration)
+		if resolveAdaptiveEffort(j.Request) == "deep" {
+			ensureFinalValidationPartition(&corpus)
+		}
+		calibrationText := renderCalibrationRecordsSeparated(corpus.Calibration, quantlabRecordSeparator)
 		files, err := writePreparedCalibration(dir, calibrationText, arch, tmpl, false)
 		if err != nil {
 			return nil, err
 		}
-		provenancePath, err := writeCalibrationPartitions(dir, family, corpus)
+		provenancePath, err := writeCalibrationPartitionsMode(dir, family, corpus, true)
 		if err != nil {
 			return nil, err
 		}

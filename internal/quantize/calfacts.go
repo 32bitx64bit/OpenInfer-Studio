@@ -11,9 +11,11 @@ import (
 type calibrationPartition string
 
 const (
-	partitionCalibration calibrationPartition = "calibration"
-	partitionSearch      calibrationPartition = "search"
-	partitionValidation  calibrationPartition = "validation"
+	partitionCalibration    calibrationPartition = "calibration"
+	partitionSearch         calibrationPartition = "search"
+	partitionValidation     calibrationPartition = "validation"
+	partitionFinal          calibrationPartition = "final"
+	quantlabRecordSeparator                      = "\n\n====\n\n"
 )
 
 type calibrationRecord struct {
@@ -28,6 +30,7 @@ type calibrationCorpus struct {
 	Calibration []calibrationRecord
 	Search      []calibrationRecord
 	Validation  []calibrationRecord
+	Final       []calibrationRecord
 }
 
 func calibrationRecordPartition(id string) calibrationPartition {
@@ -49,9 +52,30 @@ func appendCalibrationRecord(c *calibrationCorpus, r calibrationRecord) {
 		c.Search = append(c.Search, r)
 	case partitionValidation:
 		c.Validation = append(c.Validation, r)
+	case partitionFinal:
+		c.Final = append(c.Final, r)
 	default:
 		c.Calibration = append(c.Calibration, r)
 	}
+}
+
+// ensureFinalValidationPartition reserves alternating validation records for
+// Deep's independent final pass. With fewer than two records it leaves the
+// existing three-way split intact and the pipeline warns about the fallback.
+func ensureFinalValidationPartition(c *calibrationCorpus) {
+	if c == nil || len(c.Final) > 0 || len(c.Validation) < 2 {
+		return
+	}
+	kept := make([]calibrationRecord, 0, (len(c.Validation)+1)/2)
+	for i, r := range c.Validation {
+		if i%2 == 0 {
+			kept = append(kept, r)
+			continue
+		}
+		r.Partition = partitionFinal
+		c.Final = append(c.Final, r)
+	}
+	c.Validation = kept
 }
 
 // syntheticCalibrationDomains is the bundled Dynamic mix. Every partition
@@ -175,11 +199,15 @@ func alphaMarker(n int) string {
 }
 
 func renderCalibrationRecords(records []calibrationRecord) string {
+	return renderCalibrationRecordsSeparated(records, "\n\n")
+}
+
+func renderCalibrationRecordsSeparated(records []calibrationRecord, separator string) string {
 	records = interleaveRecordsByDomain(records)
 	var b strings.Builder
 	for i, r := range records {
 		if i > 0 {
-			b.WriteString("\n\n")
+			b.WriteString(separator)
 		}
 		b.WriteString(strings.TrimSpace(r.Text))
 	}
@@ -233,6 +261,7 @@ func interleaveCalibrationCorpus(c *calibrationCorpus) {
 	c.Calibration = interleaveRecordsByDomain(c.Calibration)
 	c.Search = interleaveRecordsByDomain(c.Search)
 	c.Validation = interleaveRecordsByDomain(c.Validation)
+	c.Final = interleaveRecordsByDomain(c.Final)
 }
 
 // factCalibrationText is original Q&A used to exercise FFN key–value

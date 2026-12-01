@@ -609,6 +609,13 @@ func (m *Manager) stageQuantlabCalibration(j *Job, calibDir string) error {
 		}
 		outputs["search.txt"] = "search"
 	}
+	final := filepath.Join(jobCal, "final.txt")
+	if st, err := os.Stat(final); err == nil && !st.IsDir() && st.Size() > 0 {
+		if err := copyFile(final, filepath.Join(calibDir, "final.txt")); err != nil {
+			return err
+		}
+		outputs["final.txt"] = "final"
+	}
 	domainFiles, err := filepath.Glob(filepath.Join(jobCal, "validation-*.txt"))
 	if err != nil {
 		return err
@@ -824,17 +831,23 @@ func (m *Manager) runQuantlabAdaptive(ctx context.Context, j *Job, req Request, 
 	}
 	if !resuming {
 		run, err = pipeline.Plan(pipeline.PlanOptions{
-			SourcePath:            workingSrc.PrimaryPath,
-			OutputDir:             outDir,
-			WorkDir:               workDir,
-			StateDir:              stateDir,
-			BudgetBytes:           budget,
-			TargetBPW:             targetBPW,
-			LlamaQuantize:         tools.Quantize.Path,
-			LlamaPerplexity:       tools.Perplexity.Path,
-			LlamaImatrix:          tools.IMatrix.Path,
-			ImatrixFile:           imatrixPath,
-			CalibrationDir:        calibDir,
+			SourcePath:      workingSrc.PrimaryPath,
+			OutputDir:       outDir,
+			WorkDir:         workDir,
+			StateDir:        stateDir,
+			BudgetBytes:     budget,
+			TargetBPW:       targetBPW,
+			LlamaQuantize:   tools.Quantize.Path,
+			LlamaPerplexity: tools.Perplexity.Path,
+			LlamaImatrix:    tools.IMatrix.Path,
+			ImatrixFile:     imatrixPath,
+			// Dynamic resolves generation above; do not let standalone
+			// auto-generation re-enable it for speculative draft models.
+			NoImatrix:      imatrixPath == "" && !req.GenerateIMatrix,
+			CalibrationDir: calibDir,
+			// Dynamic's established API reports quality failures and adopts the
+			// artifact; standalone Quantlab defaults to blocking publication.
+			GatesReportOnly:       true,
 			Threads:               req.Threads,
 			CtxSize:               0,
 			Effort:                effort,
