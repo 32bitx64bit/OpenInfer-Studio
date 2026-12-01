@@ -15,7 +15,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,17 +42,52 @@ type Conversation struct {
 	UpdatedAt string          `json:"updated_at"`
 }
 
+// ToolCallFunction identifies the invoked tool and JSON argument payload.
+type ToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ToolCall represents one OpenAI-style function tool call requested by a model.
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolCallFunction `json:"function"`
+}
+
+// ToolExecResult mirrors tools.ExecResult without creating an import cycle.
+type ToolExecResult struct {
+	Output     string
+	IsError    bool
+	Denied     bool
+	DurationMS int64
+	Status     string
+	Source     string
+	ServerName string
+}
+
+// ToolExecutor provides active OpenAI tool schemas and runs tool calls.
+type ToolExecutor interface {
+	OpenAITools() []map[string]any
+	MaxIterations() int
+	Execute(ctx context.Context, convID, messageID, callID, name string, rawArgs json.RawMessage) ToolExecResult
+	CancelConversation(convID string)
+}
+
 // Message is one node of the conversation tree.
 type Message struct {
-	ID        string          `json:"id"`
-	ConvID    string          `json:"conv_id"`
-	ParentID  string          `json:"parent_id"`
-	Role      string          `json:"role"`
-	Content   string          `json:"content"`
-	Reasoning string          `json:"reasoning,omitempty"`
-	Stats     json.RawMessage `json:"stats,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	CreatedAt string          `json:"created_at"`
+	ID         string          `json:"id"`
+	ConvID     string          `json:"conv_id"`
+	ParentID   string          `json:"parent_id"`
+	Role       string          `json:"role"`
+	Content    string          `json:"content"`
+	Reasoning  string          `json:"reasoning,omitempty"`
+	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	ToolName   string          `json:"tool_name,omitempty"`
+	Stats      json.RawMessage `json:"stats,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	CreatedAt  string          `json:"created_at"`
 }
 
 // GenParams are per-request generation settings (validated bounds in API).
@@ -78,6 +115,9 @@ type GenParams struct {
 	// suppress thinking). Sent as llama.cpp reasoning_budget_tokens /
 	// thinking_budget_tokens so it can change without reloading the model.
 	ReasoningBudget *int `json:"reasoning_budget,omitempty"`
+	// ToolsEnabled toggles tool calling for this conversation/request when
+	// tools are enabled globally in Settings. Nil inherits global setting.
+	ToolsEnabled *bool `json:"tools_enabled,omitempty"`
 }
 
 // mergeGenParams applies explicit request settings over persisted conversation
@@ -136,6 +176,9 @@ func mergeGenParams(saved, overrides GenParams) GenParams {
 	if overrides.ReasoningBudget != nil {
 		out.ReasoningBudget = overrides.ReasoningBudget
 	}
+	if overrides.ToolsEnabled != nil {
+		out.ToolsEnabled = overrides.ToolsEnabled
+	}
 	return out
 }
 
@@ -173,9 +216,11 @@ type Service struct {
 	events EventSink
 	eps    EndpointProvider
 	http   *http.Client
+	tools  ToolExecutor
 
 	// Active generations: conv ID → cancel.
-	cancels map[string]context.CancelFunc
+	cancelMu sync.Mutex
+	cancels  map[string]context.CancelFunc
 
 	streaming atomic.Bool
 	attachDir string
@@ -190,6 +235,9 @@ func NewService(db *sql.DB, events EventSink, eps EndpointProvider) *Service {
 	s.streaming.Store(true) // streaming is the default
 	return s
 }
+
+// SetTools attaches the unified built-in + MCP tool executor.
+func (s *Service) SetTools(te ToolExecutor) { s.tools = te }
 
 // SetAttachDir sets where chat audio attachments are stored on disk.
 func (s *Service) SetAttachDir(dir string) { s.attachDir = dir }
@@ -291,8 +339,22 @@ func (s *Service) SetParams(id string, params json.RawMessage) error {
 	return err
 }
 
+func decodeToolCalls(raw string) []ToolCall {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []ToolCall
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
 func (s *Service) Messages(convID string) ([]Message, error) {
-	rows, err := s.db.Query(`SELECT id,conv_id,parent_id,role,content,reasoning,stats_json,error,created_at
+	rows, err := s.db.Query(`SELECT id,conv_id,parent_id,role,content,reasoning,
+		COALESCE(tool_calls_json,'[]'),COALESCE(tool_call_id,''),COALESCE(tool_name,''),
+		stats_json,error,created_at
 		FROM conversation_messages WHERE conv_id=? ORDER BY created_at`, convID)
 	if err != nil {
 		return nil, err
@@ -301,10 +363,12 @@ func (s *Service) Messages(convID string) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var m Message
-		var stats string
-		if err := rows.Scan(&m.ID, &m.ConvID, &m.ParentID, &m.Role, &m.Content, &m.Reasoning, &stats, &m.Error, &m.CreatedAt); err != nil {
+		var tcJSON, stats string
+		if err := rows.Scan(&m.ID, &m.ConvID, &m.ParentID, &m.Role, &m.Content, &m.Reasoning,
+			&tcJSON, &m.ToolCallID, &m.ToolName, &stats, &m.Error, &m.CreatedAt); err != nil {
 			return nil, err
 		}
+		m.ToolCalls = decodeToolCalls(tcJSON)
 		m.Stats = json.RawMessage(stats)
 		out = append(out, m)
 	}
@@ -323,6 +387,33 @@ func (s *Service) addMessage(convID, parentID, role, content string) (*Message, 
 	return m, nil
 }
 
+func (s *Service) addToolMessage(convID, parentID, toolCallID, toolName, content string, stats any) (*Message, error) {
+	statsJSON, _ := json.Marshal(stats)
+	if len(statsJSON) == 0 || string(statsJSON) == "null" {
+		statsJSON = []byte("{}")
+	}
+	m := &Message{
+		ID:         uuid.NewString(),
+		ConvID:     convID,
+		ParentID:   parentID,
+		Role:       "tool",
+		Content:    content,
+		ToolCallID: toolCallID,
+		ToolName:   toolName,
+		Stats:      json.RawMessage(statsJSON),
+		CreatedAt:  now(),
+	}
+	_, err := s.db.Exec(`INSERT INTO conversation_messages
+		(id,conv_id,parent_id,role,content,tool_call_id,tool_name,stats_json,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		m.ID, convID, parentID, "tool", content, toolCallID, toolName, string(statsJSON), m.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.db.Exec(`UPDATE conversations SET updated_at=? WHERE id=?`, now(), convID)
+	return m, nil
+}
+
 // chain walks parent links from leaf to root, returning root→leaf order.
 func (s *Service) chain(leafID string) ([]Message, error) {
 	var rev []Message
@@ -334,13 +425,17 @@ func (s *Service) chain(leafID string) ([]Message, error) {
 		}
 		seen[cur] = true
 		var m Message
-		var stats string
-		err := s.db.QueryRow(`SELECT id,conv_id,parent_id,role,content,reasoning,stats_json,error,created_at
+		var tcJSON, stats string
+		err := s.db.QueryRow(`SELECT id,conv_id,parent_id,role,content,reasoning,
+			COALESCE(tool_calls_json,'[]'),COALESCE(tool_call_id,''),COALESCE(tool_name,''),
+			stats_json,error,created_at
 			FROM conversation_messages WHERE id=?`, cur).
-			Scan(&m.ID, &m.ConvID, &m.ParentID, &m.Role, &m.Content, &m.Reasoning, &stats, &m.Error, &m.CreatedAt)
+			Scan(&m.ID, &m.ConvID, &m.ParentID, &m.Role, &m.Content, &m.Reasoning,
+				&tcJSON, &m.ToolCallID, &m.ToolName, &stats, &m.Error, &m.CreatedAt)
 		if err != nil {
 			return nil, err
 		}
+		m.ToolCalls = decodeToolCalls(tcJSON)
 		m.Stats = json.RawMessage(stats)
 		rev = append(rev, m)
 		cur = m.ParentID
@@ -465,28 +560,159 @@ func (s *Service) Generate(ctx context.Context, convID, parentID, userContent st
 	// The stream runs in the background after the HTTP handler returns 202;
 	// it must not inherit the request context, which is canceled on return.
 	ctx, cancel := context.WithCancel(context.Background())
+	s.cancelMu.Lock()
+	if prev, ok := s.cancels[convID]; ok {
+		prev()
+	}
 	s.cancels[convID] = cancel
+	s.cancelMu.Unlock()
 
 	go func() {
 		defer cancel()
-		defer delete(s.cancels, convID)
-		stats, err := s.stream(ctx, conv, ep, chain, am.ID, params, reasonCtrl)
-		if err != nil {
-			_, _ = s.db.Exec(`UPDATE conversation_messages SET error=? WHERE id=?`, err.Error(), am.ID)
-			s.events.Publish("chat.token", TokenEvent{ConvID: convID, MessageID: am.ID, Done: true, Error: err.Error()})
-			return
-		}
-		statsJSON, _ := json.Marshal(stats)
-		_, _ = s.db.Exec(`UPDATE conversation_messages SET stats_json=? WHERE id=?`, string(statsJSON), am.ID)
-		s.events.Publish("chat.token", TokenEvent{ConvID: convID, MessageID: am.ID, Done: true, Stats: stats})
+		defer func() {
+			s.cancelMu.Lock()
+			delete(s.cancels, convID)
+			s.cancelMu.Unlock()
+		}()
+		s.runTurn(ctx, conv, ep, chain, am.ID, params, reasonCtrl)
 	}()
 	return am.ID, nil
 }
 
-// Stop cancels an in-flight generation.
+// runTurn executes one user turn, looping through tool calls and feeding
+// role:"tool" results back to llama-server until the model finishes or the
+// iteration cap is reached.
+func (s *Service) runTurn(ctx context.Context, conv Conversation, ep Endpoint,
+	chain []Message, firstAssistantID string, params GenParams, reasonCtrl gguf.Reasoning) {
+
+	var oaiTools []map[string]any
+	maxRounds := 1
+	if s.tools != nil && (params.ToolsEnabled == nil || *params.ToolsEnabled) {
+		oaiTools = s.tools.OpenAITools()
+		if len(oaiTools) > 0 {
+			maxRounds = s.tools.MaxIterations()
+			if maxRounds < 1 {
+				maxRounds = 1
+			}
+		}
+	}
+
+	curAssistantID := firstAssistantID
+	curChain := append([]Message(nil), chain...)
+	var lastStats *Stats
+
+	// Allow up to maxRounds tool rounds plus one final response round without tools.
+	totalPasses := 1
+	if len(oaiTools) > 0 {
+		totalPasses = maxRounds + 1
+	}
+
+	for pass := 0; pass < totalPasses; pass++ {
+		passTools := oaiTools
+		if pass >= maxRounds {
+			passTools = nil // force final answer after reaching max tool rounds
+		}
+		res, err := s.streamRound(ctx, conv, ep, curChain, curAssistantID, params, reasonCtrl, passTools)
+		if err != nil {
+			_, _ = s.db.Exec(`UPDATE conversation_messages SET error=? WHERE id=?`, err.Error(), curAssistantID)
+			s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Error: err.Error()})
+			return
+		}
+		lastStats = res.Stats
+		statsJSON, _ := json.Marshal(res.Stats)
+		_, _ = s.db.Exec(`UPDATE conversation_messages SET stats_json=? WHERE id=?`, string(statsJSON), curAssistantID)
+
+		if len(res.ToolCalls) == 0 || s.tools == nil || len(passTools) == 0 {
+			s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Stats: res.Stats})
+			return
+		}
+
+		// Record the completed assistant tool-calling turn in our active chain.
+		parentOfCur := ""
+		if len(curChain) > 0 {
+			parentOfCur = curChain[len(curChain)-1].ID
+		}
+		assistantNode := Message{
+			ID:        curAssistantID,
+			ConvID:    conv.ID,
+			ParentID:  parentOfCur,
+			Role:      "assistant",
+			Content:   res.Content,
+			Reasoning: res.Reasoning,
+			ToolCalls: res.ToolCalls,
+			Stats:     json.RawMessage(statsJSON),
+		}
+		curChain = append(curChain, assistantNode)
+		s.events.Publish("chat.message", map[string]any{"conv_id": conv.ID, "message": assistantNode})
+
+		prevID := curAssistantID
+		for _, tc := range res.ToolCalls {
+			if ctx.Err() != nil {
+				s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Stats: lastStats})
+				return
+			}
+			tRes := s.tools.Execute(ctx, conv.ID, curAssistantID, tc.ID, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+			toolMeta := map[string]any{
+				"source":      tRes.Source,
+				"server_name": tRes.ServerName,
+				"is_error":    tRes.IsError,
+				"denied":      tRes.Denied,
+				"duration_ms": tRes.DurationMS,
+				"status":      tRes.Status,
+			}
+			toolMsg, err := s.addToolMessage(conv.ID, prevID, tc.ID, tc.Function.Name, tRes.Output, toolMeta)
+			if err != nil {
+				s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Error: err.Error()})
+				return
+			}
+			prevID = toolMsg.ID
+			curChain = append(curChain, *toolMsg)
+			s.events.Publish("chat.tool_result", map[string]any{
+				"conv_id":         conv.ID,
+				"message_id":      curAssistantID,
+				"tool_message_id": toolMsg.ID,
+				"call_id":         tc.ID,
+				"name":            tc.Function.Name,
+				"source":          tRes.Source,
+				"server_name":     tRes.ServerName,
+				"output":          tRes.Output,
+				"is_error":        tRes.IsError,
+				"denied":          tRes.Denied,
+				"duration_ms":     tRes.DurationMS,
+				"status":          tRes.Status,
+			})
+		}
+
+		if ctx.Err() != nil {
+			s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Stats: lastStats})
+			return
+		}
+
+		nextAM, err := s.addMessage(conv.ID, prevID, "assistant", "")
+		if err != nil {
+			s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Error: err.Error()})
+			return
+		}
+		curAssistantID = nextAM.ID
+		s.events.Publish("chat.message", map[string]any{
+			"conv_id":   conv.ID,
+			"message":   nextAM,
+			"streaming": true,
+		})
+	}
+	s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: curAssistantID, Done: true, Stats: lastStats})
+}
+
+// Stop cancels an in-flight generation and any pending tool approvals.
 func (s *Service) Stop(convID string) {
-	if c, ok := s.cancels[convID]; ok {
+	s.cancelMu.Lock()
+	c := s.cancels[convID]
+	s.cancelMu.Unlock()
+	if c != nil {
 		c()
+	}
+	if s.tools != nil {
+		s.tools.CancelConversation(convID)
 	}
 }
 
@@ -502,9 +728,38 @@ type Stats struct {
 	FinishReason     string  `json:"finish_reason,omitempty"`
 }
 
-// stream posts the chat completion request and consumes SSE.
-func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
-	chain []Message, assistantID string, params GenParams, reasonCtrl gguf.Reasoning) (*Stats, error) {
+type roundResult struct {
+	Content   string
+	Reasoning string
+	ToolCalls []ToolCall
+	Stats     *Stats
+}
+
+func normalizeToolCalls(in []ToolCall) []ToolCall {
+	var out []ToolCall
+	for _, tc := range in {
+		if strings.TrimSpace(tc.Function.Name) == "" {
+			continue
+		}
+		if strings.TrimSpace(tc.ID) == "" {
+			tc.ID = "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		}
+		if strings.TrimSpace(tc.Type) == "" {
+			tc.Type = "function"
+		}
+		if strings.TrimSpace(tc.Function.Arguments) == "" {
+			tc.Function.Arguments = "{}"
+		}
+		out = append(out, tc)
+	}
+	return out
+}
+
+// streamRound posts one chat completion request (optionally with OpenAI tools)
+// and consumes SSE or a single JSON response.
+func (s *Service) streamRound(ctx context.Context, conv Conversation, ep Endpoint,
+	chain []Message, assistantID string, params GenParams, reasonCtrl gguf.Reasoning,
+	oaiTools []map[string]any) (*roundResult, error) {
 
 	msgs, err := s.buildOAIMessages(conv, chain)
 	if err != nil {
@@ -520,6 +775,10 @@ func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
 	}
 	if stream {
 		body["stream_options"] = map[string]any{"include_usage": true}
+	}
+	if len(oaiTools) > 0 {
+		body["tools"] = oaiTools
+		body["tool_choice"] = "auto"
 	}
 	applyParams(body, params, reasonCtrl)
 
@@ -540,7 +799,11 @@ func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		msg := strings.TrimSpace(string(b))
+		if len(oaiTools) > 0 && strings.Contains(strings.ToLower(msg), "jinja") {
+			return nil, fmt.Errorf("tool calling requires --jinja on llama-server (reload the model with Jinja enabled in Load Config): %s", msg)
+		}
+		return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, msg)
 	}
 
 	s.eps.Touch(conv.ModelID)
@@ -554,6 +817,14 @@ func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
 	stats := &Stats{}
 	firstToken := false
 	var tagSplit reasoning.Splitter
+
+	type tcAccum struct {
+		id   string
+		typ  string
+		name strings.Builder
+		args strings.Builder
+	}
+	tcByIdx := map[int]*tcAccum{}
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
@@ -574,6 +845,15 @@ func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
 				Delta struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -639,6 +919,29 @@ func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
 					s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: assistantID, Delta: cDelta})
 				}
 			}
+			for _, dtc := range ch.Delta.ToolCalls {
+				if !firstToken {
+					stats.TimeToFirstToken = time.Since(start).Seconds()
+					firstToken = true
+				}
+				acc := tcByIdx[dtc.Index]
+				if acc == nil {
+					acc = &tcAccum{}
+					tcByIdx[dtc.Index] = acc
+				}
+				if dtc.ID != "" {
+					acc.id = dtc.ID
+				}
+				if dtc.Type != "" {
+					acc.typ = dtc.Type
+				}
+				if dtc.Function.Name != "" {
+					acc.name.WriteString(dtc.Function.Name)
+				}
+				if dtc.Function.Arguments != "" {
+					acc.args.WriteString(dtc.Function.Arguments)
+				}
+			}
 		}
 		if chunk.Usage != nil {
 			stats.PromptTokens = chunk.Usage.PromptTokens
@@ -666,25 +969,58 @@ func (s *Service) stream(ctx context.Context, conv Conversation, ep Endpoint,
 			s.events.Publish("chat.token", TokenEvent{ConvID: conv.ID, MessageID: assistantID, Delta: cDelta})
 		}
 	}
+
+	var toolCalls []ToolCall
+	if len(tcByIdx) > 0 {
+		idxs := make([]int, 0, len(tcByIdx))
+		for idx := range tcByIdx {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+		rawCalls := make([]ToolCall, 0, len(idxs))
+		for _, idx := range idxs {
+			acc := tcByIdx[idx]
+			rawCalls = append(rawCalls, ToolCall{
+				ID:   acc.id,
+				Type: acc.typ,
+				Function: ToolCallFunction{
+					Name:      acc.name.String(),
+					Arguments: acc.args.String(),
+				},
+			})
+		}
+		toolCalls = normalizeToolCalls(rawCalls)
+	}
+	tcJSONBytes, _ := json.Marshal(toolCalls)
+	if len(toolCalls) == 0 {
+		tcJSONBytes = []byte("[]")
+	}
+
 	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		// Persist partial content on stream errors.
-		_, _ = s.db.Exec(`UPDATE conversation_messages SET content=?, reasoning=? WHERE id=?`,
-			content.String(), reasoningBuf.String(), assistantID)
-		return stats, fmt.Errorf("stream interrupted: %w", err)
+		_, _ = s.db.Exec(`UPDATE conversation_messages SET content=?, reasoning=?, tool_calls_json=? WHERE id=?`,
+			content.String(), reasoningBuf.String(), string(tcJSONBytes), assistantID)
+		return &roundResult{Content: content.String(), Reasoning: reasoningBuf.String(), ToolCalls: toolCalls, Stats: stats},
+			fmt.Errorf("stream interrupted: %w", err)
 	}
 
 	stats.TotalSeconds = time.Since(start).Seconds()
 	if stats.TokensPerSecond == 0 && stats.CompletionTokens > 0 && stats.TotalSeconds > 0 {
 		stats.TokensPerSecond = float64(stats.CompletionTokens) / stats.TotalSeconds
 	}
-	_, err = s.db.Exec(`UPDATE conversation_messages SET content=?, reasoning=? WHERE id=?`,
-		content.String(), reasoningBuf.String(), assistantID)
-	return stats, err
+	_, err = s.db.Exec(`UPDATE conversation_messages SET content=?, reasoning=?, tool_calls_json=? WHERE id=?`,
+		content.String(), reasoningBuf.String(), string(tcJSONBytes), assistantID)
+	return &roundResult{
+		Content:   content.String(),
+		Reasoning: reasoningBuf.String(),
+		ToolCalls: toolCalls,
+		Stats:     stats,
+	}, err
 }
 
 // nonStreamingResponse handles a stream:false completion: the whole reply is
 // parsed at once and emitted as a single delta before the done event.
-func (s *Service) nonStreamingResponse(resp *http.Response, convID, assistantID string, start time.Time) (*Stats, error) {
+func (s *Service) nonStreamingResponse(resp *http.Response, convID, assistantID string, start time.Time) (*roundResult, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return nil, err
@@ -693,8 +1029,9 @@ func (s *Service) nonStreamingResponse(resp *http.Response, convID, assistantID 
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content          string `json:"content"`
-				ReasoningContent string `json:"reasoning_content"`
+				Content          string     `json:"content"`
+				ReasoningContent string     `json:"reasoning_content"`
+				ToolCalls        []ToolCall `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *struct {
@@ -719,9 +1056,11 @@ func (s *Service) nonStreamingResponse(resp *http.Response, convID, assistantID 
 		return nil, fmt.Errorf("server error: %s", full.Error.Message)
 	}
 	var content, reasoningText string
+	var toolCalls []ToolCall
 	if len(full.Choices) > 0 {
 		content = full.Choices[0].Message.Content
 		reasoningText = full.Choices[0].Message.ReasoningContent
+		toolCalls = normalizeToolCalls(full.Choices[0].Message.ToolCalls)
 	}
 	// Upstream may dump thought markup into content; peel it into reasoning_content.
 	if taggedR, taggedC := reasoning.Split(content); taggedR != "" || taggedC != content {
@@ -749,20 +1088,29 @@ func (s *Service) nonStreamingResponse(resp *http.Response, convID, assistantID 
 		stats.TokensPerSecond = float64(stats.CompletionTokens) / stats.TotalSeconds
 	}
 
-	_, err = s.db.Exec(`UPDATE conversation_messages SET content=?, reasoning=? WHERE id=?`,
-		content, reasoningText, assistantID)
+	tcJSONBytes, _ := json.Marshal(toolCalls)
+	if len(toolCalls) == 0 {
+		tcJSONBytes = []byte("[]")
+	}
+	_, err = s.db.Exec(`UPDATE conversation_messages SET content=?, reasoning=?, tool_calls_json=? WHERE id=?`,
+		content, reasoningText, string(tcJSONBytes), assistantID)
 	if err != nil {
-		return stats, err
+		return &roundResult{Content: content, Reasoning: reasoningText, ToolCalls: toolCalls, Stats: stats}, err
 	}
 	// One consolidated event so the UI updates identically to streaming.
-	s.events.Publish("chat.token", TokenEvent{ConvID: convID, MessageID: assistantID, Delta: content, Reasoning: reasoningText})
-	return stats, nil
+	if content != "" || reasoningText != "" {
+		s.events.Publish("chat.token", TokenEvent{ConvID: convID, MessageID: assistantID, Delta: content, Reasoning: reasoningText})
+	}
+	return &roundResult{Content: content, Reasoning: reasoningText, ToolCalls: toolCalls, Stats: stats}, nil
 }
 
 type oaiMessage struct {
-	Role             string `json:"role"`
-	Content          any    `json:"content"`
-	ReasoningContent string `json:"reasoning_content,omitempty"`
+	Role             string     `json:"role"`
+	Content          any        `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Name             string     `json:"name,omitempty"`
 }
 
 // buildOAIMessages constructs OpenAI-compatible messages, expanding audio
@@ -778,7 +1126,7 @@ func (s *Service) buildOAIMessages(conv Conversation, chain []Message) ([]oaiMes
 		if m.Error != "" {
 			continue
 		}
-		if m.Role == "assistant" && m.Content == "" && m.Reasoning == "" {
+		if m.Role == "assistant" && m.Content == "" && m.Reasoning == "" && len(m.ToolCalls) == 0 {
 			continue
 		}
 		content, err := s.messageContent(m)
@@ -786,8 +1134,16 @@ func (s *Service) buildOAIMessages(conv Conversation, chain []Message) ([]oaiMes
 			return nil, err
 		}
 		msg := oaiMessage{Role: m.Role, Content: content}
-		if m.Role == "assistant" && m.Reasoning != "" {
-			msg.ReasoningContent = m.Reasoning
+		if m.Role == "assistant" {
+			if m.Reasoning != "" {
+				msg.ReasoningContent = m.Reasoning
+			}
+			if len(m.ToolCalls) > 0 {
+				msg.ToolCalls = m.ToolCalls
+			}
+		} else if m.Role == "tool" {
+			msg.ToolCallID = m.ToolCallID
+			msg.Name = m.ToolName
 		}
 		msgs = append(msgs, msg)
 	}
