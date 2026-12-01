@@ -89,6 +89,10 @@ var knownFlags = map[string]string{
 	"--reasoning-preserve":    "reasoning-preserve",
 	"--no-reasoning-preserve": "no-reasoning-preserve",
 	"--speculative-draft":     "speculative-draft",
+	"--n-loops":               "n-loops",
+	"--loop-count":            "n-loops",
+	"--early-exit-threshold":  "early-exit-threshold",
+	"--spec-loop-draft":       "spec-loop-draft",
 }
 
 // flagRe finds long flags anywhere in help text (help formats vary wildly

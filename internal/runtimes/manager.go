@@ -61,6 +61,8 @@ type Runtime struct {
 	HelpOutput     string   `json:"help_output,omitempty"`
 	Preferred      bool     `json:"preferred"`
 	Healthy        bool     `json:"healthy"`
+	BuildNumber    int      `json:"build_number,omitempty"`
+	SupportsLooped bool     `json:"supports_looped"`
 	Capabilities   []string `json:"capabilities"`
 	UsedByModels   []string `json:"used_by_models"`
 }
@@ -110,6 +112,9 @@ func (m *Manager) List() ([]Runtime, error) {
 		}
 		r.Preferred = pref == 1
 		r.Healthy = healthy == 1
+		isDiff := strings.Contains(strings.ToLower(r.ID), "sd") || strings.Contains(strings.ToLower(r.ExecutablePath), "sd-server")
+		r.BuildNumber = ParseBuildNumber(r.Build, r.ReleaseID, r.VersionOutput)
+		r.SupportsLooped = SupportsLoopedModels(r.BuildNumber, isDiff)
 		// Correct custom imports that were recorded as cpu before backend
 		// detection existed. Only upgrade from cpu when evidence finds a GPU
 		// backend — never downgrade a stored label without path hints.

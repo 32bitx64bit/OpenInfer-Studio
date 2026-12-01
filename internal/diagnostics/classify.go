@@ -48,6 +48,9 @@ type rule struct {
 }
 
 var rules = []rule{
+	{ClassUnsupportedArch, regexp.MustCompile(`(?i)(unknown model architecture|unsupported architecture).*(inkling2[_-]?loop|ouro)`),
+		"The selected llama.cpp build does not support this looped transformer architecture.",
+		"Install llama.cpp build b12600 or newer (with PR #32694 & #32704 loop-scale fixes) from Serve & Ops → Runtimes and pin it to this model."},
 	{ClassUnsupportedArch, regexp.MustCompile(`(?i)(unknown model architecture|unsupported architecture|architecture.*not supported)`),
 		"The runtime does not support this model architecture.",
 		"Update to a newer llama.cpp runtime, or try a different build."},
