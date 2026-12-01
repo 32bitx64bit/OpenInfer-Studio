@@ -973,19 +973,17 @@ Item {
         anchors.fill: parent
         spacing: 0
 
-        // ---- toolbar ----
+        // ---- Single sleek Studio 2.0 toolbar (collapsed from 2 stacked bars) ----
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 52
-            color: AppTheme.bgAlt
-            border.color: AppTheme.border
-            border.width: 0
+            Layout.preferredHeight: 48
+            color: AppTheme.content
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: AppTheme.border }
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 12
-                anchors.rightMargin: 12
-                spacing: 8
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 6
 
                 AppButton {
                     text: page.paletteOpen ? "◂ Nodes" : "▸ Nodes"
@@ -994,7 +992,7 @@ Item {
                 }
                 AppComboBox {
                     id: wfCombo
-                    Layout.preferredWidth: 210
+                    Layout.preferredWidth: 196
                     model: page.workflows
                     textRole: "name"
                     displayText: page.workflowId ? (page.graph.name || "Untitled workflow") : "No workflow"
@@ -1020,21 +1018,34 @@ Item {
                         }
                     }
                 }
+                AppButton {
+                    text: "Edit ▾"
+                    flat: true
+                    onClicked: graphEditMenu.popup()
+                    Menu {
+                        id: graphEditMenu
+                        y: parent.height
+                        MenuItem { text: "Undo"; enabled: page.canUndo; onTriggered: page.undoEdit() }
+                        MenuItem { text: "Redo"; enabled: page.canRedo; onTriggered: page.redoEdit() }
+                        MenuItem { text: "Selection actions…"; enabled: page.selectedIds.length > 0; onTriggered: selectionMenu.popup() }
+                        MenuItem { text: "Apply runtime defaults"; enabled: page.selectedRuntimeDefaults !== null; onTriggered: page.applyRuntimeDefaults() }
+                        MenuSeparator {}
+                        MenuItem { text: "Import JSON…"; onTriggered: importDialog.open() }
+                        MenuItem { text: "Export JSON…"; enabled: page.workflowId !== "" && !page.inspectingRun; onTriggered: { exportDialog.workflowId = page.workflowId; exportDialog.open() } }
+                        MenuItem { text: page.forceRun ? "✓ Force rerun (ignore cache)" : "Force rerun (ignore cache)"; enabled: !page.inspectingRun; onTriggered: page.forceRun = !page.forceRun }
+                        MenuSeparator {}
+                        MenuItem { text: "Delete workflow…"; enabled: page.workflowId !== ""; onTriggered: deleteConfirm.open() }
+                    }
+                }
                 AppTextField {
                     id: nameField
-                    visible: page.workflowId !== ""
-                    Layout.preferredWidth: 170
-                    implicitHeight: 32
+                    visible: page.workflowId !== "" && page.width > 1100
+                    Layout.preferredWidth: 148
+                    implicitHeight: 30
                     placeholderText: "Workflow name"
                     text: page.graph.name || ""
                     enabled: !page.inspectingRun
                     onEditingFinished: page.rename(text)
-                }
-                AppButton {
-                    visible: page.workflowId !== ""
-                    text: "Delete"
-                    flat: true
-                    onClicked: deleteConfirm.open()
                 }
                 Label {
                     visible: page.saveState !== ""
@@ -1045,21 +1056,16 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                Label {
-                    visible: page.workflowId !== "" && !page.inspectingRun && page.errorCount() > 0
-                    text: page.errorCount() + (page.errorCount() === 1 ? " problem" : " problems")
-                    color: AppTheme.warning
-                    font.pixelSize: AppTheme.fontSmall
-                    font.weight: Font.DemiBold
+                AppButton { text: "Back to editor"; visible: page.inspectingRun; onClicked: page.returnToEditor() }
+                Tag {
+                    visible: page.workflowId !== "" && !page.inspectingRun && (page.errorCount() > 0 || page.planSummary() !== "")
+                    text: page.errorCount() > 0
+                        ? (page.errorCount() + (page.errorCount() === 1 ? " problem" : " problems"))
+                        : page.planSummary()
+                    tone: page.errorCount() > 0 ? AppTheme.warning : AppTheme.success
                 }
-                Label {
-                    visible: page.workflowId !== "" && !page.inspectingRun && page.errorCount() === 0 && page.planSummary() !== ""
-                    text: page.planSummary()
-                    color: AppTheme.textDim
-                    font.pixelSize: AppTheme.fontSmall
-                    elide: Text.ElideRight
-                    Layout.maximumWidth: 320
-                }
+                AppButton { text: "Map"; flat: !page.minimapOpen; onClicked: page.minimapOpen = !page.minimapOpen }
+                AppButton { text: "History"; flat: !page.historyOpen; onClicked: page.historyOpen = !page.historyOpen }
                 AppButton {
                     visible: page.running
                     text: "Cancel"
@@ -1072,52 +1078,11 @@ Item {
                     onClicked: page.run(page.selectedId)
                 }
                 AppButton {
-                    text: page.activeRunCount > 0 ? "Queue run (" + page.activeRunCount + ")" : "▶  Run"
+                    text: page.activeRunCount > 0 ? "Queue (" + page.activeRunCount + ")" : "▶ Run"
                     primary: true
                     enabled: page.workflowId !== "" && !page.inspectingRun
                     onClicked: page.run("")
                 }
-            }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 40
-            color: AppTheme.bgAlt
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 12; anchors.rightMargin: 12
-                spacing: 6
-                AppButton { text: "Undo"; flat: true; enabled: page.canUndo; onClicked: page.undoEdit() }
-                AppButton { text: "Redo"; flat: true; enabled: page.canRedo; onClicked: page.redoEdit() }
-                AppButton {
-                    text: "Selection ▾"; flat: true; enabled: page.selectedIds.length > 0
-                    onClicked: selectionMenu.popup()
-                }
-                AppButton { text: "Import JSON"; flat: true; onClicked: importDialog.open() }
-                AppButton {
-                    text: "Export JSON"; flat: true; enabled: page.workflowId !== "" && !page.inspectingRun
-                    onClicked: { exportDialog.workflowId = page.workflowId; exportDialog.open() }
-                }
-                CheckBox { text: "Force rerun"; checked: page.forceRun; enabled: !page.inspectingRun; onToggled: page.forceRun = checked }
-                AppButton {
-                    text: "Runtime defaults"; flat: true
-                    enabled: page.selectedRuntimeDefaults !== null
-                    onClicked: page.applyRuntimeDefaults()
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Apply advertised defaults to the selected sampler and its connected size; one undo step"
-                }
-                Label {
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    text: page.inspectingRun ? "Run " + page.runId.substring(0, 8) + " · " + (page.selectedRun.state || "") + " · snapshot"
-                        : page.selectedIds.length > 1 ? page.selectedIds.length + " selected"
-                        : "Drag to select · Ctrl/Shift adds · Middle drag pans"
-                    color: AppTheme.textFaint; font.pixelSize: AppTheme.fontSmall
-                }
-                AppButton { text: "Back to editor"; visible: page.inspectingRun; onClicked: page.returnToEditor() }
-                AppButton { text: "Map"; flat: true; onClicked: page.minimapOpen = !page.minimapOpen }
-                AppButton { text: "History"; flat: !page.historyOpen; onClicked: page.historyOpen = !page.historyOpen }
             }
         }
 
