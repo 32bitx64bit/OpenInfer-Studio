@@ -11,11 +11,13 @@ import (
 	"github.com/openinfer/openinfer-studio/internal/hostit"
 	"github.com/openinfer/openinfer-studio/internal/huggingface"
 	"github.com/openinfer/openinfer-studio/internal/instances"
+	"github.com/openinfer/openinfer-studio/internal/mcp"
 	"github.com/openinfer/openinfer-studio/internal/mediagen"
 	"github.com/openinfer/openinfer-studio/internal/models"
 	"github.com/openinfer/openinfer-studio/internal/proxy"
 	"github.com/openinfer/openinfer-studio/internal/quantize"
 	"github.com/openinfer/openinfer-studio/internal/runtimes"
+	"github.com/openinfer/openinfer-studio/internal/tools"
 	"github.com/openinfer/openinfer-studio/internal/workflow"
 )
 
@@ -37,6 +39,8 @@ type Deps struct {
 	Logs     *diagnostics.Manager
 	Quant    *quantize.Manager
 	Workflow *workflow.Service
+	MCP      *mcp.Manager
+	Tools    *tools.Registry
 }
 
 // RegisterRoutes wires every REST endpoint and the event WebSocket.
@@ -150,6 +154,20 @@ func (s *Server) RegisterRoutes(d *Deps) {
 	s.Handle("GET /api/v1/chat/{id}/messages", h.listMessages)
 	s.Handle("POST /api/v1/chat/{id}/generate", h.generate)
 	s.Handle("POST /api/v1/chat/{id}/stop", h.stopGeneration)
+	s.Handle("POST /api/v1/chat/{id}/tools/{call_id}/approve", h.approveToolCall)
+
+	s.Handle("GET /api/v1/tools", h.getTools)
+	s.Handle("PUT /api/v1/tools/config", h.putToolsConfig)
+
+	s.Handle("GET /api/v1/mcp/servers", h.listMCPServers)
+	s.Handle("POST /api/v1/mcp/servers", h.createMCPServer)
+	s.Handle("POST /api/v1/mcp/import", h.importMCPJSON)
+	s.Handle("PUT /api/v1/mcp/servers/{id}", h.updateMCPServer)
+	s.Handle("DELETE /api/v1/mcp/servers/{id}", h.deleteMCPServer)
+	s.Handle("POST /api/v1/mcp/servers/{id}/connect", h.connectMCPServer)
+	s.Handle("POST /api/v1/mcp/servers/{id}/disconnect", h.disconnectMCPServer)
+	s.Handle("POST /api/v1/mcp/servers/{id}/test", h.testMCPServer)
+	s.Handle("GET /api/v1/mcp/servers/{id}/logs", h.mcpServerLogs)
 
 	s.Handle("GET /api/v1/server", h.getServer)
 	s.Handle("PUT /api/v1/server", h.putServer)

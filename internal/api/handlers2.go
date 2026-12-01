@@ -550,6 +550,12 @@ func (h *handlers) applyChatTemplateDefaults(modelID string, s *instances.LoadSe
 	_ = json.Unmarshal(m.Metadata, &meta)
 	multimodal := m.ProjectorPath != "" || meta.HasAudio || meta.HasVision || meta.Multimodal
 	instances.ApplyTemplateDefaults(s, m.Architecture, multimodal, meta.SpeculativeDraft, meta.IsEmbedding, meta.Reasoning)
+	// Tool calling / MCP in llama-server requires --jinja so OpenAI tool schemas
+	// and tool_calls responses are formatted and parsed by the model template.
+	if !meta.SpeculativeDraft && !meta.IsEmbedding && s.Jinja == nil && h.d.Settings != nil && h.d.Settings.Get("tools.enabled", "0") == "1" {
+		t := true
+		s.Jinja = &t
+	}
 }
 
 // applyEmbedderDefaults turns on --embedding for detected embedders/rerankers

@@ -533,10 +533,29 @@ only reads those at launch, so changing one reloads the model).
 | PATCH `/chat/{id}` | title, model_id, system, archived, params |
 | DELETE `/chat/{id}` | delete |
 | GET `/chat/{id}/messages` | full message tree (branches included) |
-| POST `/chat/{id}/generate` | `{parent_id?, content?, params?, audio?}` → streams `chat.token`. `params.reasoning_effort` is a template-native level (`low`/`medium`/`high`/`xhigh`/…) or `off` when the model can disable thinking. Translated to llama.cpp `chat_template_kwargs` from GGUF chat-template detection (`metadata.reasoning`). `params.reasoning_budget` caps think tokens for that request (`-1` unlimited, `0` suppress thinking) and is forwarded as llama.cpp `reasoning_budget_tokens` / `thinking_budget_tokens` (no model reload). `audio` requires Settings `experimental.audio_models=1` and a `has_audio` model (`{path\|data, format?, name?}`) |
-| POST `/chat/{id}/stop` | cancel generation |
+| POST `/chat/{id}/generate` | `{parent_id?, content?, params?, audio?}` → streams `chat.token`. `params.reasoning_effort` is a template-native level (`low`/`medium`/`high`/`xhigh`/…) or `off` when the model can disable thinking. Translated to llama.cpp `chat_template_kwargs` from GGUF chat-template detection (`metadata.reasoning`). `params.reasoning_budget` caps think tokens for that request (`-1` unlimited, `0` suppress thinking) and is forwarded as llama.cpp `reasoning_budget_tokens` / `thinking_budget_tokens` (no model reload). `params.tools_enabled` toggles tool calling for this chat when globally enabled. `audio` requires Settings `experimental.audio_models=1` and a `has_audio` model (`{path\|data, format?, name?}`) |
+| POST `/chat/{id}/stop` | cancel generation (and any pending tool approvals) |
+| POST `/chat/{id}/tools/{call_id}/approve` | `{approved, allow_session?}` → approve or deny a paused tool call |
 
-Setting keys of note: `experimental.audio_models` (`"0"`/`"1"`, default off) gates audio discovery labels and chat audio attachments (stays experimental while upstream llama.cpp marks audio as such). `onboarding.completed` (`"0"`/`"1"`) tracks whether the first-run setup wizard has been finished or skipped.
+## Tools & MCP
+
+All chat tool calling and built-in system capabilities are **disabled by default** and must be enabled via Settings (`tools.enabled=1`). When `tools.enabled=1`, chat model loads automatically default `--jinja` on (when supported by the runtime) so `llama-server` can format OpenAI `tools` and parse `tool_calls`.
+
+| Method & path | Purpose |
+|---|---|
+| GET `/tools` | `{config, builtin_groups, active_tools, pending_approvals}` |
+| PUT `/tools/config` | update `{enabled?, approval_mode?, allowed_roots?, command_timeout_sec?, max_iterations?, builtins?}` |
+| GET `/mcp/servers` | list configured MCP servers with live state (`disconnected\|connecting\|connected\|error`), tool count, discovered tools, and masked secret key lists |
+| POST `/mcp/servers` | create a `stdio` (argv only, supervised via `internal/processes`) or `http` (Streamable HTTP + legacy SSE fallback) MCP server |
+| PUT `/mcp/servers/{id}` | update an MCP server (preserves existing OS keychain secrets when omitted or set to `__KEYCHAIN__`) |
+| DELETE `/mcp/servers/{id}` | disconnect, remove keychain secrets, and delete server |
+| POST `/mcp/servers/{id}/connect\|disconnect\|test` | connect/discover tools or disconnect |
+| POST `/mcp/import` | import standard `{"mcpServers": {...}}` JSON (Claude Desktop / Cursor / LM Studio format) |
+| GET `/mcp/servers/{id}/logs` | redacted stderr and connection log tail |
+
+Events: `mcp.server_state` (`id`, `name`, `state`, `error?`, `tool_count`), `tools.updated`, `chat.tool_call` (`conv_id`, `message_id`, `call_id`, `name`, `source`, `server_name?`, `arguments`, `dangerous`, `requires_approval`, `status`), and `chat.tool_result` (`conv_id`, `message_id`, `tool_message_id`, `call_id`, `name`, `source`, `server_name?`, `output`, `is_error`, `denied`, `duration_ms`, `status`).
+
+Setting keys of note: `experimental.audio_models` (`"0"`/`"1"`, default off) gates audio discovery labels and chat audio attachments (stays experimental while upstream llama.cpp marks audio as such). `onboarding.completed` (`"0"`/`"1"`) tracks whether the first-run setup wizard has been finished or skipped. Tool policy keys: `tools.enabled`, `tools.approval_mode` (`ask`\|`ask_all`\|`auto`), `tools.allowed_roots`, `tools.command_timeout_sec`, `tools.max_iterations`, and `tools.builtin.{filesystem_read,filesystem_write,run_command,system_info,web_fetch}`. Sensitive MCP env vars and HTTP headers live only in the OS keychain.
 
 ## Public server
 

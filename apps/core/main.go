@@ -27,11 +27,13 @@ import (
 	"github.com/openinfer/openinfer-studio/internal/hostit"
 	"github.com/openinfer/openinfer-studio/internal/huggingface"
 	"github.com/openinfer/openinfer-studio/internal/instances"
+	"github.com/openinfer/openinfer-studio/internal/mcp"
 	"github.com/openinfer/openinfer-studio/internal/mediagen"
 	"github.com/openinfer/openinfer-studio/internal/models"
 	"github.com/openinfer/openinfer-studio/internal/proxy"
 	"github.com/openinfer/openinfer-studio/internal/quantize"
 	"github.com/openinfer/openinfer-studio/internal/runtimes"
+	"github.com/openinfer/openinfer-studio/internal/tools"
 	"github.com/openinfer/openinfer-studio/internal/version"
 	"github.com/openinfer/openinfer-studio/internal/workflow"
 	"github.com/openinfer/openinfer-studio/migrations"
@@ -182,10 +184,14 @@ func main() {
 		}
 	}()
 
+	mcpMgr := mcp.NewManager(db.DB, hub, logs.Logger("mcp", slog.LevelInfo).Logger)
+	toolReg := tools.NewRegistry(settings, mcpMgr, hub)
+
 	chatEP := &chatEndpointAdapter{im: im}
 	chatSvc := chat.NewService(db.DB, hub, chatEP)
 	chatSvc.SetStreaming(settings.Get("chat.streaming", "1") != "0")
 	chatSvc.SetAttachDir(layout.Attachments)
+	chatSvc.SetTools(&chatToolsAdapter{reg: toolReg})
 
 	proxyEP := &proxyEndpointAdapter{im: im}
 	px := proxy.NewServer(proxyEP, db.DB, logs.Logger("proxy", slog.LevelInfo).Logger)
@@ -207,6 +213,8 @@ func main() {
 		Hub: hub, Layout: layout, DB: db, Settings: settings, HF: hf, DL: dl,
 		RT: rt, Lib: lib, IM: im, Media: media, Chat: chatSvc, Proxy: px, HostIt: hostIt, Logs: logs, Quant: qm,
 		Workflow: workflow.NewService(db.DB, lib, media, hub),
+		MCP:      mcpMgr,
+		Tools:    toolReg,
 	})
 	if err := srv.Start(*portFlag); err != nil {
 		fmt.Fprintf(os.Stderr, `{"ready":false,"error":%q}`+"\n", "bind: "+err.Error())
@@ -225,11 +233,16 @@ func main() {
 		return
 	}
 
+	// Auto-connect enabled MCP servers in the background when tools are enabled.
+	if settings.Get(tools.SettingEnabled, "0") == "1" {
+		mcpMgr.StartEnabled(context.Background())
+	}
+
 	// Parent-death watchdog: exit when the launcher disappears so inference
 	// processes (and this backend) are never abandoned.
 	if *ppidFlag > 0 {
 		go watchParent(*ppidFlag, log, func() {
-			shutdown(log, im, media, px, hostIt, srv)
+			shutdown(log, im, media, mcpMgr, px, hostIt, srv)
 			os.Exit(0)
 		})
 	}
@@ -238,15 +251,18 @@ func main() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
-	shutdown(log, im, media, px, hostIt, srv)
+	shutdown(log, im, media, mcpMgr, px, hostIt, srv)
 }
 
-func shutdown(log *diagnostics.Logger, im *instances.Manager, media *mediagen.Manager, px *proxy.Server, hi *hostit.Bridge, srv *api.Server) {
+func shutdown(log *diagnostics.Logger, im *instances.Manager, media *mediagen.Manager, mcpMgr *mcp.Manager, px *proxy.Server, hi *hostit.Bridge, srv *api.Server) {
 	log.Info("shutting down")
 	if hi != nil {
 		_ = hi.SyncTimeout(0, false)
 	}
 	px.Stop()
+	if mcpMgr != nil {
+		mcpMgr.StopAll()
+	}
 	im.StopAll()
 	if media != nil {
 		media.StopAll()

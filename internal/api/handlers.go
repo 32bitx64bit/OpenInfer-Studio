@@ -117,6 +117,19 @@ func (h *handlers) applySetting(key, value string) {
 		}
 	case "chat.streaming":
 		h.d.Chat.SetStreaming(value != "0")
+	default:
+		if strings.HasPrefix(key, "tools.") {
+			if key == "tools.enabled" && value == "1" && h.d.MCP != nil {
+				h.d.MCP.StartEnabled(context.Background())
+			}
+			if h.d.Hub != nil {
+				count := 0
+				if h.d.Tools != nil {
+					count = len(h.d.Tools.ActiveDefinitions())
+				}
+				h.d.Hub.Publish("tools.updated", map[string]any{"key": key, "tool_count": count})
+			}
+		}
 	}
 }
 
