@@ -18,10 +18,11 @@ Item {
     signal openModels()
     signal configureModel(string modelId)
     signal openConsole(string modelId)
+    signal openToolsSettings()
 
     property bool sidebarOpen: true
     property bool inspectorOpen: true
-    property string inspectorTab: "params" // params | loop | telemetry
+    property string inspectorTab: "params" // params | tools | loop | telemetry
     property string convSearch: ""
     property bool showArchived: false
 
@@ -40,6 +41,9 @@ Item {
     property var lastStats: null
     property string errorText: ""
     property var expandedReasoning: ({})
+    property var expandedTools: ({})
+    property var liveToolCalls: ({})
+    property var pendingApprovalList: []
     property string pendingAudioPath: ""
     property string pendingAudioName: ""
     property bool loadingSystemPrompt: false
@@ -47,8 +51,63 @@ Item {
     property var chatParams: ({
         "temperature": 0.7, "top_p": 0.95, "top_k": 40,
         "min_p": 0.05, "repeat_penalty": 1.05, "max_tokens": 4096,
-        "reasoning_effort": "", "reasoning_budget": -1
+        "reasoning_effort": "", "reasoning_budget": -1,
+        "tools_enabled": true
     })
+
+    readonly property bool convToolsOn: page.chatParams.tools_enabled !== false
+
+    readonly property var toolResultsByCallId: {
+        var map = {}
+        var ch = page.chain || []
+        for (var i = 0; i < ch.length; i++) {
+            var m = ch[i]
+            if (m && m.role === "tool" && m.tool_call_id) {
+                var st = m.stats || {}
+                map[m.tool_call_id] = {
+                    "call_id": m.tool_call_id,
+                    "name": m.tool_name || "",
+                    "output": m.content || "",
+                    "source": st.source || "",
+                    "server_name": st.server_name || "",
+                    "is_error": !!st.is_error,
+                    "denied": !!st.denied,
+                    "duration_ms": Number(st.duration_ms || 0),
+                    "status": st.status || (st.denied ? "denied" : (st.is_error ? "error" : "done")),
+                    "requires_approval": false
+                }
+            }
+        }
+        var live = page.liveToolCalls || {}
+        for (var cid in live) {
+            if (!Object.prototype.hasOwnProperty.call(live, cid)) continue
+            var prev = map[cid] || {}
+            map[cid] = Object.assign({}, prev, live[cid])
+        }
+        return map
+    }
+
+    readonly property var visibleChain: {
+        var ch = page.chain || []
+        var ownedCallIds = {}
+        for (var i = 0; i < ch.length; i++) {
+            var m = ch[i]
+            if (m && m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
+                for (var j = 0; j < m.tool_calls.length; j++) {
+                    if (m.tool_calls[j] && m.tool_calls[j].id)
+                        ownedCallIds[m.tool_calls[j].id] = true
+                }
+            }
+        }
+        var out = []
+        for (var k = 0; k < ch.length; k++) {
+            var msg = ch[k]
+            if (msg && msg.role === "tool" && msg.tool_call_id && ownedCallIds[msg.tool_call_id])
+                continue
+            out.push(msg)
+        }
+        return out
+    }
 
     readonly property var chatModels: rootModels()
     function rootModels() {
@@ -187,6 +246,68 @@ Item {
         page.setReasoningExpanded(msgId, !page.reasoningExpanded(msgId))
     }
 
+    function toolExpanded(callId) {
+        return !!page.expandedTools[callId]
+    }
+
+    function setToolExpanded(callId, open) {
+        var next = Object.assign({}, page.expandedTools)
+        next[callId] = !!open
+        page.expandedTools = next
+    }
+
+    function toggleTool(callId) {
+        page.setToolExpanded(callId, !page.toolExpanded(callId))
+    }
+
+    function prettyArgs(raw) {
+        if (!raw) return "{}"
+        try {
+            return JSON.stringify(JSON.parse(String(raw)), null, 2)
+        } catch (e) {
+            return String(raw)
+        }
+    }
+
+    function toolStatusLabel(st) {
+        if (st === "pending_approval") return "Approval required"
+        if (st === "running") return "Running…"
+        if (st === "denied") return "Denied"
+        if (st === "error") return "Error"
+        if (st === "done") return "Done"
+        return "Called"
+    }
+
+    function toolStatusTone(st) {
+        if (st === "pending_approval") return AppTheme.warning
+        if (st === "running") return AppTheme.info
+        if (st === "denied" || st === "error") return AppTheme.danger
+        if (st === "done") return AppTheme.success
+        return AppTheme.textFaint
+    }
+
+    function approveTool(callId, approved, allowSession) {
+        if (!page.currentConv || !page.api || !callId) return
+        var cid = page.currentConv.id
+        var nextLive = Object.assign({}, page.liveToolCalls)
+        if (nextLive[callId]) {
+            nextLive[callId] = Object.assign({}, nextLive[callId], {
+                "requires_approval": false,
+                "status": approved ? "running" : "denied"
+            })
+            page.liveToolCalls = nextLive
+        }
+        page.pendingApprovalList = (page.pendingApprovalList || []).filter(function(p) { return p.call_id !== callId })
+        page.api.post("/api/v1/chat/" + cid + "/tools/" + callId + "/approve", {
+            "approved": !!approved,
+            "allow_session": !!allowSession
+        }, function(st, data) {
+            if (st !== 200 && page.store) {
+                page.store.toast((data && (data.detail || data.error)) || "Failed to send tool decision", "error")
+            }
+        })
+    }
+
     function reasoningPreview(text) {
         if (!text) return ""
         var one = String(text).replace(/\s+/g, " ").trim()
@@ -247,6 +368,16 @@ Item {
         page.streamingId = ""
         page.streamContent = ""
         page.streamReasoning = ""
+        page.liveToolCalls = ({})
+        page.pendingApprovalList = []
+        if (page.store && page.store.toolsCatalog && page.store.toolsCatalog.pending_approvals) {
+            var pend = []
+            var allP = page.store.toolsCatalog.pending_approvals
+            for (var pi = 0; pi < allP.length; pi++) {
+                if (allP[pi] && allP[pi].conv_id === c.id) pend.push(allP[pi])
+            }
+            page.pendingApprovalList = pend
+        }
         loadParamsFromConv(c)
         page.api.get("/api/v1/chat/" + c.id + "/messages", function(st, data) {
             if (st !== 200 || !page.currentConv || page.currentConv.id !== c.id) return
@@ -260,7 +391,8 @@ Item {
         var base = {
             "temperature": 0.7, "top_p": 0.95, "top_k": 40,
             "min_p": 0.05, "repeat_penalty": 1.05, "max_tokens": 4096,
-            "reasoning_effort": "", "reasoning_budget": -1
+            "reasoning_effort": "", "reasoning_budget": -1,
+            "tools_enabled": true
         }
         if (c && c.params) {
             for (var k in c.params) base[k] = c.params[k]
@@ -449,6 +581,7 @@ Item {
                     page.errorText = payload.error
                     page.generating = false
                     page.streamingId = ""
+                    page.pendingApprovalList = []
                     reloadMessagesTimer.restart()
                     return
                 }
@@ -462,11 +595,38 @@ Item {
                 scrollEndTimer.restart()
                 if (payload.done) {
                     page.generating = false
+                    page.pendingApprovalList = []
                     page.lastStats = payload.stats || null
                     reloadMessagesTimer.restart()
                 }
             } else if (name === "chat.message" && page.currentConv && payload.conv_id === page.currentConv.id) {
+                if (payload.streaming && payload.message && payload.message.id) {
+                    page.streamContent = ""
+                    page.streamReasoning = ""
+                    page.beginStreamingMessage(payload.message.id)
+                }
                 reloadMessagesTimer.restart()
+            } else if (name === "chat.tool_call" && page.currentConv && payload.conv_id === page.currentConv.id && payload.call_id) {
+                var nextTC = Object.assign({}, page.liveToolCalls)
+                nextTC[payload.call_id] = Object.assign({}, nextTC[payload.call_id] || {}, payload)
+                page.liveToolCalls = nextTC
+                if (payload.requires_approval) {
+                    page.setToolExpanded(payload.call_id, true)
+                    var filt = (page.pendingApprovalList || []).filter(function(p) { return p.call_id !== payload.call_id })
+                    filt.push(payload)
+                    page.pendingApprovalList = filt
+                } else {
+                    page.pendingApprovalList = (page.pendingApprovalList || []).filter(function(p) { return p.call_id !== payload.call_id })
+                }
+                reloadMessagesTimer.restart()
+                scrollEndTimer.restart()
+            } else if (name === "chat.tool_result" && page.currentConv && payload.conv_id === page.currentConv.id && payload.call_id) {
+                var nextTR = Object.assign({}, page.liveToolCalls)
+                nextTR[payload.call_id] = Object.assign({}, nextTR[payload.call_id] || {}, payload, { "requires_approval": false })
+                page.liveToolCalls = nextTR
+                page.pendingApprovalList = (page.pendingApprovalList || []).filter(function(p) { return p.call_id !== payload.call_id })
+                reloadMessagesTimer.restart()
+                scrollEndTimer.restart()
             } else if (name === "instance.state_changed" && page.loadingModel) {
                 Qt.callLater(page.checkPendingLoad)
             }
@@ -784,38 +944,84 @@ Item {
                 }
             }
 
-            // Error banner
+            // Error banner (height-capped and scrollable so large tool/server errors never crowd out the chat)
             Rectangle {
+                id: chatErrorBanner
+                objectName: "chatErrorBanner"
                 visible: page.errorText !== ""
                 Layout.fillWidth: true
-                implicitHeight: errRow.implicitHeight + 14
+                readonly property int maxBannerHeight: Math.min(180, Math.max(72, Math.floor(centerStage.height * 0.32)))
+                Layout.preferredHeight: Math.min(maxBannerHeight, Math.max(46, errEdit.contentHeight + 16))
+                Layout.maximumHeight: maxBannerHeight
+                clip: true
                 color: Qt.alpha(AppTheme.danger, 0.14)
+                Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.alpha(AppTheme.danger, 0.35) }
                 RowLayout {
                     id: errRow
                     anchors.fill: parent
-                    anchors.margins: 7
-                    anchors.leftMargin: 16; anchors.rightMargin: 12
-                    Label {
-                        text: page.errorText
-                        color: AppTheme.danger
-                        font.pixelSize: AppTheme.fontSmall
-                        wrapMode: Text.WordWrap
+                    anchors.topMargin: 7
+                    anchors.bottomMargin: 7
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 12
+                    spacing: 8
+                    Flickable {
+                        id: errFlick
+                        objectName: "chatErrorFlick"
                         Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        contentWidth: width
+                        contentHeight: errEdit.contentHeight
+                        interactive: contentHeight > height
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar {
+                            policy: errFlick.contentHeight > errFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+                        }
+                        TextEdit {
+                            id: errEdit
+                            objectName: "chatErrorText"
+                            width: errFlick.width
+                            rightPadding: 14
+                            y: contentHeight < errFlick.height ? Math.floor((errFlick.height - contentHeight) / 2) : 0
+                            text: page.errorText
+                            color: AppTheme.danger
+                            font.pixelSize: AppTheme.fontSmall
+                            wrapMode: TextEdit.Wrap
+                            readOnly: true
+                            selectByMouse: true
+                            onTextChanged: errFlick.contentY = 0
+                        }
                     }
-                    AppButton { text: "Dismiss"; flat: true; onClicked: page.errorText = "" }
+                    RowLayout {
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 4
+                        AppButton {
+                            objectName: "chatErrorCopy"
+                            text: "Copy"
+                            flat: true
+                            onClicked: if (page.store) page.store.copyText(page.errorText, "Copied error")
+                        }
+                        AppButton {
+                            objectName: "chatErrorDismiss"
+                            text: "Dismiss"
+                            flat: true
+                            onClicked: page.errorText = ""
+                        }
+                    }
                 }
             }
 
             // Messages Stream
             ListView {
                 id: chatList
+                objectName: "chatMessageList"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
                 topMargin: 18
                 bottomMargin: 18
                 spacing: 16
-                model: page.chain
+                model: page.visibleChain
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar {}
 
@@ -1050,7 +1256,7 @@ Item {
                             // Streaming indicator while waiting for answer tokens
                             RowLayout {
                                 Layout.fillWidth: true
-                                visible: !msgWrap.isUser && msgWrap.isStreamingThis && msgWrap.shownContent === ""
+                                visible: !msgWrap.isUser && msgWrap.isStreamingThis && msgWrap.shownContent === "" && !(modelData.tool_calls && modelData.tool_calls.length > 0)
                                 spacing: 6
                                 BusyIndicator { running: true; implicitWidth: 16; implicitHeight: 16 }
                                 Label {
@@ -1067,6 +1273,232 @@ Item {
                                 Layout.fillWidth: true
                                 content: msgWrap.shownContent
                                 streaming: msgWrap.isStreamingThis
+                            }
+
+                            // Tool Calls executed during this assistant turn (built-in & MCP)
+                            Repeater {
+                                model: (!msgWrap.isUser && modelData.tool_calls && modelData.tool_calls.length > 0) ? modelData.tool_calls : []
+                                delegate: Rectangle {
+                                    id: tcCard
+                                    required property var modelData
+                                    readonly property string callId: modelData.id || ""
+                                    readonly property string fnName: (modelData.function && modelData.function.name) ? modelData.function.name : ""
+                                    readonly property string fnArgs: (modelData.function && modelData.function.arguments) ? modelData.function.arguments : "{}"
+                                    readonly property var callInfo: page.toolResultsByCallId[callId] || null
+                                    readonly property string callStatus: callInfo ? (callInfo.status || "done") : (page.generating ? "running" : "done")
+                                    readonly property bool awaitingApproval: callStatus === "pending_approval"
+                                    readonly property bool expanded: awaitingApproval || page.toolExpanded(callId)
+                                    readonly property string callOutput: callInfo ? (callInfo.output || "") : ""
+                                    readonly property string callSource: callInfo ? (callInfo.source || "") : (fnName.indexOf("mcp__") === 0 ? "mcp" : "builtin")
+                                    readonly property string serverName: callInfo ? (callInfo.server_name || "") : ""
+
+                                    Layout.fillWidth: true
+                                    implicitHeight: tcCol.implicitHeight + 16
+                                    clip: true
+                                    radius: AppTheme.radiusSmall
+                                    color: AppTheme.surface
+                                    border.color: awaitingApproval
+                                        ? Qt.alpha(AppTheme.warning, 0.75)
+                                        : (callStatus === "error" || callStatus === "denied")
+                                            ? Qt.alpha(AppTheme.danger, 0.5)
+                                            : AppTheme.border
+
+                                    ColumnLayout {
+                                        id: tcCol
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        spacing: 6
+
+                                        // Clickable header row
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+                                            HoverHandler { id: tcHeadHover; cursorShape: Qt.PointingHandCursor }
+                                            TapHandler { onTapped: page.toggleTool(tcCard.callId) }
+
+                                            Label {
+                                                text: tcCard.expanded ? "▾" : "▸"
+                                                color: AppTheme.textFaint
+                                                font.pixelSize: AppTheme.fontSmall
+                                            }
+                                            AppIcon {
+                                                name: tcCard.callSource === "mcp" ? "plug" : "tools"
+                                                size: 13
+                                                color: page.toolStatusTone(tcCard.callStatus)
+                                            }
+                                            Label {
+                                                text: tcCard.fnName
+                                                color: AppTheme.text
+                                                font.family: "monospace"
+                                                font.pixelSize: AppTheme.fontSmall
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                            Tag {
+                                                text: tcCard.callSource === "mcp"
+                                                    ? ("MCP" + (tcCard.serverName ? (": " + tcCard.serverName) : ""))
+                                                    : "Built-in"
+                                                tone: AppTheme.textDim
+                                            }
+                                            BusyIndicator {
+                                                visible: tcCard.callStatus === "running"
+                                                running: visible
+                                                implicitWidth: 14; implicitHeight: 14
+                                            }
+                                            Tag {
+                                                text: page.toolStatusLabel(tcCard.callStatus)
+                                                    + ((tcCard.callInfo && tcCard.callInfo.duration_ms > 0) ? (" · " + tcCard.callInfo.duration_ms + "ms") : "")
+                                                tone: page.toolStatusTone(tcCard.callStatus)
+                                            }
+                                        }
+
+                                        // Expanded Arguments + Approval + Output
+                                        ColumnLayout {
+                                            visible: tcCard.expanded
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.borderSubtle }
+
+                                            Label { text: "Arguments"; color: AppTheme.textFaint; font.pixelSize: 11; font.weight: Font.Medium }
+                                            Rectangle {
+                                                objectName: "toolArgsBox"
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: Math.min(140, Math.max(28, argsEdit.contentHeight + 12))
+                                                Layout.maximumHeight: 140
+                                                clip: true
+                                                radius: 4
+                                                color: AppTheme.bg
+                                                border.color: AppTheme.borderSubtle
+                                                Flickable {
+                                                    id: argsFlick
+                                                    objectName: "toolArgsFlick"
+                                                    anchors.fill: parent
+                                                    anchors.margins: 6
+                                                    clip: true
+                                                    contentWidth: width
+                                                    contentHeight: argsEdit.contentHeight
+                                                    interactive: contentHeight > height
+                                                    boundsBehavior: Flickable.StopAtBounds
+                                                    ScrollBar.vertical: ScrollBar {
+                                                        policy: argsFlick.contentHeight > argsFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+                                                    }
+                                                    TextEdit {
+                                                        id: argsEdit
+                                                        width: argsFlick.width
+                                                        rightPadding: 12
+                                                        readOnly: true
+                                                        selectByMouse: true
+                                                        wrapMode: TextEdit.WrapAnywhere
+                                                        color: AppTheme.textDim
+                                                        font.family: "monospace"
+                                                        font.pixelSize: AppTheme.fontSmall
+                                                        text: page.prettyArgs(tcCard.fnArgs)
+                                                    }
+                                                }
+                                            }
+
+                                            // Inline Approval prompt
+                                            Rectangle {
+                                                visible: tcCard.awaitingApproval
+                                                Layout.fillWidth: true
+                                                implicitHeight: apprRow.implicitHeight + 14
+                                                clip: true
+                                                radius: 4
+                                                color: Qt.alpha(AppTheme.warning, 0.12)
+                                                border.color: Qt.alpha(AppTheme.warning, 0.45)
+                                                RowLayout {
+                                                    id: apprRow
+                                                    anchors.fill: parent
+                                                    anchors.margins: 7
+                                                    spacing: 6
+                                                    Label {
+                                                        text: "Allow this tool call?"
+                                                        color: AppTheme.warning
+                                                        font.pixelSize: AppTheme.fontSmall
+                                                        font.weight: Font.DemiBold
+                                                        elide: Text.ElideRight
+                                                        Layout.fillWidth: true
+                                                    }
+                                                    AppButton {
+                                                        text: "Allow once"
+                                                        primary: true
+                                                        onClicked: page.approveTool(tcCard.callId, true, false)
+                                                    }
+                                                    AppButton {
+                                                        text: "Allow for chat"
+                                                        onClicked: page.approveTool(tcCard.callId, true, true)
+                                                    }
+                                                    AppButton {
+                                                        text: "Deny"
+                                                        danger: true
+                                                        onClicked: page.approveTool(tcCard.callId, false, false)
+                                                    }
+                                                }
+                                            }
+
+                                            // Tool Output
+                                            ColumnLayout {
+                                                visible: tcCard.callOutput !== ""
+                                                Layout.fillWidth: true
+                                                spacing: 4
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    Label {
+                                                        text: (tcCard.callStatus === "error" || tcCard.callStatus === "denied") ? "Error / Output" : "Output"
+                                                        color: (tcCard.callStatus === "error" || tcCard.callStatus === "denied") ? AppTheme.danger : AppTheme.textFaint
+                                                        font.pixelSize: 11
+                                                        font.weight: Font.Medium
+                                                        Layout.fillWidth: true
+                                                    }
+                                                    AppButton {
+                                                        text: "Copy"
+                                                        flat: true
+                                                        onClicked: if (page.store) page.store.copyText(tcCard.callOutput, "Copied tool output")
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    objectName: "toolOutputBox"
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: Math.min(220, Math.max(28, outEdit.contentHeight + 12))
+                                                    Layout.maximumHeight: 220
+                                                    clip: true
+                                                    radius: 4
+                                                    color: AppTheme.bg
+                                                    border.color: (tcCard.callStatus === "error" || tcCard.callStatus === "denied")
+                                                        ? Qt.alpha(AppTheme.danger, 0.4) : AppTheme.borderSubtle
+                                                    Flickable {
+                                                        id: outFlick
+                                                        objectName: "toolOutputFlick"
+                                                        anchors.fill: parent
+                                                        anchors.margins: 6
+                                                        clip: true
+                                                        contentWidth: width
+                                                        contentHeight: outEdit.contentHeight
+                                                        interactive: contentHeight > height
+                                                        boundsBehavior: Flickable.StopAtBounds
+                                                        ScrollBar.vertical: ScrollBar {
+                                                            policy: outFlick.contentHeight > outFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+                                                        }
+                                                        TextEdit {
+                                                            id: outEdit
+                                                            width: outFlick.width
+                                                            rightPadding: 12
+                                                            readOnly: true
+                                                            selectByMouse: true
+                                                            wrapMode: TextEdit.WrapAnywhere
+                                                            color: AppTheme.textDim
+                                                            font.family: "monospace"
+                                                            font.pixelSize: AppTheme.fontSmall
+                                                            text: tcCard.callOutput
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             // Action row with INLINE branch switcher (‹ 1 / 2 ›)
@@ -1099,6 +1531,7 @@ Item {
                                 }
 
                                 AppButton {
+                                    visible: msgWrap.shownContent !== ""
                                     text: "Copy"; flat: true
                                     onClicked: if (page.store) page.store.copyText(msgWrap.shownContent, "Copied message")
                                 }
@@ -1119,8 +1552,111 @@ Item {
                 }
             }
 
+            // Sticky Pending Tool Approval bar (visible above composer if awaiting decision;
+            // height-capped with scrollable arguments so large payloads never crowd out the chat)
+            Rectangle {
+                id: stickyApprovalBar
+                objectName: "stickyApprovalBar"
+                visible: page.pendingApprovalList.length > 0
+                Layout.fillWidth: true
+                readonly property var firstReq: page.pendingApprovalList.length > 0 ? page.pendingApprovalList[0] : null
+                readonly property bool hasArgs: !!(firstReq && firstReq.arguments)
+                readonly property int maxBarHeight: Math.min(200, Math.max(96, Math.floor(centerStage.height * 0.35)))
+                readonly property int maxArgsHeight: Math.max(28, maxBarHeight - stickyApprHeader.implicitHeight - 22)
+                readonly property int desiredArgsHeight: hasArgs ? Math.min(maxArgsHeight, Math.max(24, stickyArgsEdit.contentHeight + 10)) : 0
+                Layout.preferredHeight: Math.min(maxBarHeight, stickyApprHeader.implicitHeight + (hasArgs ? desiredArgsHeight + 6 : 0) + 16)
+                Layout.maximumHeight: maxBarHeight
+                clip: true
+                color: Qt.alpha(AppTheme.warning, 0.14)
+                Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: Qt.alpha(AppTheme.warning, 0.45) }
+                ColumnLayout {
+                    id: stickyApprCol
+                    width: Math.min(780, parent.width - 36)
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: 8
+                    anchors.bottomMargin: 8
+                    spacing: 6
+                    RowLayout {
+                        id: stickyApprHeader
+                        Layout.fillWidth: true
+                        spacing: 8
+                        AppIcon { name: "warning"; size: 15; color: AppTheme.warning }
+                        Label {
+                            text: stickyApprovalBar.firstReq
+                                ? ("Approval required for " + stickyApprovalBar.firstReq.name
+                                   + (stickyApprovalBar.firstReq.server_name ? (" (" + stickyApprovalBar.firstReq.server_name + ")") : "")
+                                   + (page.pendingApprovalList.length > 1 ? (" (+" + (page.pendingApprovalList.length - 1) + " more)") : ""))
+                                : ""
+                            color: AppTheme.text
+                            font.pixelSize: AppTheme.fontSmall
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        AppButton {
+                            objectName: "stickyApprovalAllowOnce"
+                            text: "Allow once"
+                            primary: true
+                            onClicked: if (stickyApprovalBar.firstReq) page.approveTool(stickyApprovalBar.firstReq.call_id, true, false)
+                        }
+                        AppButton {
+                            objectName: "stickyApprovalAllowChat"
+                            text: "Allow for chat"
+                            onClicked: if (stickyApprovalBar.firstReq) page.approveTool(stickyApprovalBar.firstReq.call_id, true, true)
+                        }
+                        AppButton {
+                            objectName: "stickyApprovalDeny"
+                            text: "Deny"
+                            danger: true
+                            onClicked: if (stickyApprovalBar.firstReq) page.approveTool(stickyApprovalBar.firstReq.call_id, false, false)
+                        }
+                    }
+                    Rectangle {
+                        objectName: "stickyApprovalArgsBox"
+                        visible: stickyApprovalBar.hasArgs
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        radius: 4
+                        color: Qt.alpha(AppTheme.bg, 0.55)
+                        border.color: Qt.alpha(AppTheme.warning, 0.3)
+                        Flickable {
+                            id: stickyArgsFlick
+                            objectName: "stickyApprovalArgsFlick"
+                            anchors.fill: parent
+                            anchors.margins: 5
+                            clip: true
+                            contentWidth: width
+                            contentHeight: stickyArgsEdit.contentHeight
+                            interactive: contentHeight > height
+                            boundsBehavior: Flickable.StopAtBounds
+                            ScrollBar.vertical: ScrollBar {
+                                policy: stickyArgsFlick.contentHeight > stickyArgsFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+                            }
+                            TextEdit {
+                                id: stickyArgsEdit
+                                objectName: "stickyApprovalArgsText"
+                                width: stickyArgsFlick.width
+                                rightPadding: 12
+                                readOnly: true
+                                selectByMouse: true
+                                wrapMode: TextEdit.WrapAnywhere
+                                color: AppTheme.textDim
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                text: stickyApprovalBar.firstReq ? page.prettyArgs(stickyApprovalBar.firstReq.arguments) : ""
+                                onTextChanged: stickyArgsFlick.contentY = 0
+                            }
+                        }
+                    }
+                }
+            }
+
             // Clean Composer Bar with inline power pills
             Item {
+                objectName: "chatComposerBar"
                 Layout.fillWidth: true
                 implicitHeight: composerCard.implicitHeight + 24
 
@@ -1212,6 +1748,21 @@ Item {
                                 }
                             }
 
+                            // Inline Tools & MCP toggle pill
+                            FilterChip {
+                                text: (page.store && page.store.toolsEnabled)
+                                    ? ("Tools: " + (page.convToolsOn ? (page.store.activeToolCount + " active") : "Paused"))
+                                    : "Tools: Off"
+                                active: !!(page.store && page.store.toolsEnabled && page.convToolsOn && page.store.activeToolCount > 0)
+                                onClicked: {
+                                    if (!page.store || !page.store.toolsEnabled) {
+                                        page.openToolsSettings()
+                                    } else {
+                                        page.updateParam("tools_enabled", !page.convToolsOn)
+                                    }
+                                }
+                            }
+
                             // Experimental Audio attachment button
                             AppButton {
                                 visible: page.canAttachAudio()
@@ -1270,7 +1821,8 @@ Item {
                             Layout.fillWidth: true
                             items: [
                                 { "id": "params",    "label": "Params" },
-                                { "id": "loop",      "label": page.activeLoop ? "Loop & Ctx" : "Model" },
+                                { "id": "tools",     "label": "Tools" },
+                                { "id": "loop",      "label": page.activeLoop ? "Loop" : "Model" },
                                 { "id": "telemetry", "label": "Live" }
                             ]
                             currentId: page.inspectorTab
@@ -1349,6 +1901,119 @@ Item {
                                 label: "Max Output Tokens"; from: 64; to: 65536; stepSize: 64; decimals: 0
                                 value: page.chatParams.max_tokens
                                 onEdited: function(v) { page.updateParam("max_tokens", v) }
+                            }
+                        }
+
+                        // TAB: TOOLS & MCP
+                        ColumnLayout {
+                            visible: page.inspectorTab === "tools"
+                            Layout.fillWidth: true
+                            spacing: 10
+
+                            Card {
+                                Layout.fillWidth: true
+                                implicitHeight: tSumCol.implicitHeight + 20
+                                ColumnLayout {
+                                    id: tSumCol
+                                    anchors.fill: parent
+                                    anchors.margins: 10
+                                    spacing: 6
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        AppIcon { name: "tools"; size: 14; color: AppTheme.accent }
+                                        Label { text: "Tools & MCP"; color: AppTheme.text; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                                        Tag {
+                                            text: (page.store && page.store.toolsEnabled) ? "Enabled" : "Off"
+                                            tone: (page.store && page.store.toolsEnabled) ? AppTheme.success : AppTheme.textFaint
+                                        }
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: (page.store && page.store.toolsEnabled)
+                                            ? (page.store.activeToolCount + " active tool(s) · " + page.store.connectedMcpCount + " MCP server(s) connected")
+                                            : "Enable built-in system tools or connect MCP servers in Settings."
+                                        color: AppTheme.textDim
+                                        font.pixelSize: AppTheme.fontSmall
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    RowLayout {
+                                        visible: !!(page.store && page.store.toolsEnabled)
+                                        Layout.fillWidth: true
+                                        Label { text: "Use tools in this chat"; color: AppTheme.text; font.pixelSize: AppTheme.fontSmall; Layout.fillWidth: true }
+                                        AppSwitch {
+                                            checked: page.convToolsOn
+                                            onToggled: page.updateParam("tools_enabled", checked)
+                                        }
+                                    }
+                                    AppButton {
+                                        Layout.fillWidth: true
+                                        text: "Configure Tools & MCP…"
+                                        primary: !(page.store && page.store.toolsEnabled)
+                                        onClicked: page.openToolsSettings()
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: !!(page.store && page.store.toolsEnabled)
+                                text: "Active Tools (" + (page.store ? page.store.activeToolCount : 0) + ")"
+                                color: AppTheme.textFaint
+                                font.pixelSize: AppTheme.fontSmall
+                                font.weight: Font.Medium
+                            }
+
+                            Label {
+                                visible: !!(page.store && page.store.toolsEnabled && page.store.activeToolCount === 0)
+                                Layout.fillWidth: true
+                                text: "No built-in groups enabled and no MCP servers connected yet."
+                                color: AppTheme.textFaint
+                                font.italic: true
+                                font.pixelSize: AppTheme.fontSmall
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Repeater {
+                                model: (page.store && page.store.activeTools) ? page.store.activeTools : []
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: tiCol.implicitHeight + 12
+                                    radius: AppTheme.radiusSmall
+                                    color: AppTheme.surface
+                                    border.color: AppTheme.borderSubtle
+                                    ColumnLayout {
+                                        id: tiCol
+                                        anchors.fill: parent
+                                        anchors.margins: 6
+                                        spacing: 3
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            Label {
+                                                text: modelData.name || ""
+                                                color: AppTheme.text
+                                                font.family: "monospace"
+                                                font.pixelSize: 11
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                            Tag {
+                                                text: modelData.source === "mcp" ? (modelData.server_name || "MCP") : "Built-in"
+                                                tone: modelData.source === "mcp" ? AppTheme.info : AppTheme.accent
+                                            }
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData.description || ""
+                                            color: AppTheme.textDim
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                            maximumLineCount: 3
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
                             }
                         }
 

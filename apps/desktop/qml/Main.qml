@@ -523,6 +523,7 @@ ApplicationWindow {
                     onOpenModels: window.goTo("models", "hub")
                     onConfigureModel: function(mid) { loadStudioDrawer.openFor(mid) }
                     onOpenConsole: function(mid) { consoleDrawer.openFor(mid) }
+                    onOpenToolsSettings: settingsDrawer.openToTools()
                 }
 
                 ModelsWorkspace {
@@ -586,6 +587,7 @@ ApplicationWindow {
         onOpenQuantize: function(mid) { quantWs.prefillModel(mid); window.goTo("quantlab", "") }
         onOpenActivity: activityDrawer.open()
         onOpenSettings: settingsDrawer.open()
+        onOpenToolsSettings: settingsDrawer.openToTools()
     }
 
     ActiveInstancesPopover {
@@ -680,14 +682,22 @@ ApplicationWindow {
                 anchors.right: parent.right
                 width: Math.min(toastList.width, toastLbl.implicitWidth + 28)
                 height: 38
+                clip: true
                 radius: AppTheme.radiusSmall + 2
                 color: toastDelegate.kind === "success" ? AppTheme.success
                      : toastDelegate.kind === "error" ? AppTheme.danger : AppTheme.surfaceHi
                 border.color: AppTheme.border
                 Text {
                     id: toastLbl
-                    anchors.centerIn: parent
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    horizontalAlignment: Text.AlignHCenter
                     text: toastDelegate.text
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
                     color: toastDelegate.kind === "info" ? AppTheme.text : "white"
                     font.pixelSize: AppTheme.fontSmall
                     font.weight: Font.Medium
