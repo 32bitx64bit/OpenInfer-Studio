@@ -56,7 +56,8 @@ ColumnLayout {
         delegate: Item {
             Layout.fillWidth: true
             implicitHeight: modelData.type === "code" ? codeBlock.implicitHeight
-                : (mdEdit.visible ? mdEdit.implicitHeight : 0)
+                : (mdEdit.visible ? mdEdit.contentHeight + mdEdit.topPadding + mdEdit.bottomPadding : 0)
+            Layout.preferredHeight: implicitHeight
 
             TextEdit {
                 id: mdEdit
@@ -93,7 +94,7 @@ ColumnLayout {
                     RowLayout {
                         Layout.fillWidth: true
                         Label {
-                            text: modelData.lang !== "" ? modelData.lang : "code"
+                            text: (modelData.lang && modelData.lang !== "") ? modelData.lang : "code"
                             color: AppTheme.textFaint
                             font.pixelSize: AppTheme.fontSmall
                             font.family: "monospace"
@@ -112,6 +113,7 @@ ColumnLayout {
 
                     TextEdit {
                         Layout.fillWidth: true
+                        Layout.preferredHeight: contentHeight + topPadding + bottomPadding
                         text: CodeHL.highlight(modelData.text, modelData.lang, root.tokenColors)
                         textFormat: TextEdit.RichText
                         readOnly: true

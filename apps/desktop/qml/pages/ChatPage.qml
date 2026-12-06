@@ -30,7 +30,90 @@ Item {
     property var expandedReasoning: ({})   // messageId → bool
     property bool _pinningChat: false
     property int _chatSwitchGen: 0
+    property int _reloadSeq: 0
     property var _pendingChatLoad: null
+    ListModel { id: chainModel }
+    property var chainMessagesById: ({})
+    onChainChanged: page.syncChainModel()
+
+    function syncChainModel() {
+        var list = page.chain || []
+        var byId = {}
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].id)
+                byId[list[i].id] = list[i]
+        }
+        page.chainMessagesById = byId
+
+        var idx = 0
+        while (idx < list.length) {
+            var wantId = list[idx] ? String(list[idx].id || "") : ""
+            if (idx < chainModel.count) {
+                var curId = chainModel.get(idx).msgId
+                if (curId === wantId) {
+                    idx++
+                    continue
+                }
+                var foundAt = -1
+                for (var k = idx + 1; k < chainModel.count; k++) {
+                    if (chainModel.get(k).msgId === wantId) { foundAt = k; break }
+                }
+                if (foundAt >= 0) {
+                    chainModel.remove(idx, foundAt - idx)
+                    idx++
+                    continue
+                }
+                var appearsLater = false
+                for (var m = idx + 1; m < list.length; m++) {
+                    if (list[m] && String(list[m].id || "") === curId) { appearsLater = true; break }
+                }
+                if (appearsLater) {
+                    chainModel.insert(idx, { "msgId": wantId })
+                    idx++
+                    continue
+                }
+                chainModel.setProperty(idx, "msgId", wantId)
+                idx++
+            } else {
+                chainModel.append({ "msgId": wantId })
+                idx++
+            }
+        }
+        if (chainModel.count > list.length) {
+            chainModel.remove(list.length, chainModel.count - list.length)
+        }
+    }
+
+    function commitStreamedMessage(msgId, content, reasoning, stats) {
+        if (!msgId) return
+        var updated = false
+        var msgs = (page.messages || []).slice()
+        for (var i = 0; i < msgs.length; i++) {
+            if (msgs[i] && msgs[i].id === msgId) {
+                var copy = Object.assign({}, msgs[i])
+                if (content !== "") copy.content = content
+                if (reasoning !== "") copy.reasoning = reasoning
+                if (stats) copy.stats = stats
+                msgs[i] = copy
+                updated = true
+                break
+            }
+        }
+        if (!updated) return
+        page.messages = msgs
+        var ch = (page.chain || []).slice()
+        for (var j = 0; j < ch.length; j++) {
+            if (ch[j] && ch[j].id === msgId) {
+                var chCopy = Object.assign({}, ch[j])
+                if (content !== "") chCopy.content = content
+                if (reasoning !== "") chCopy.reasoning = reasoning
+                if (stats) chCopy.stats = stats
+                ch[j] = chCopy
+                break
+            }
+        }
+        page.chain = ch
+    }
     property string pendingAudioPath: ""
     property string pendingAudioName: ""
     property bool conversationsLoading: false
@@ -307,6 +390,11 @@ Item {
             })
             return
         }
+        if (!same) {
+            page._reloadSeq++
+            chainModel.clear()
+            page.chainMessagesById = ({})
+        }
         page._pendingChatLoad = { "gen": gen, "st": 0, "data": null, "ready": false }
         chatFadeIn.stop()
         if (!chatFadeOut.running)
@@ -504,10 +592,13 @@ Item {
         }
         input.text = ""
         page.errorText = ""
+        page._reloadSeq++
         page.generating = true
         page.streamingId = ""
         page.streamContent = ""
         page.streamReasoning = ""
+        chatList.stickToEnd = true
+        page.pinChatToEnd()
         var body = { "content": text, "params": paramsDrawer.params }
         if (hasAudio) {
             body.audio = {
@@ -530,8 +621,7 @@ Item {
             if (page.messages[i].id === messageId) { exists = true; break }
         }
         if (exists) {
-            chatList.stickToEnd = true
-            page.pinChatToEnd()
+            if (chatList.stickToEnd) page.pinChatToEnd()
             return
         }
         var msg = {
@@ -546,16 +636,18 @@ Item {
         var ch = page.chain.slice()
         ch.push(msg)
         page.chain = ch
-        chatList.stickToEnd = true
-        page.pinChatToEnd()
+        if (chatList.stickToEnd) page.pinChatToEnd()
     }
 
     function regenerate(assistantMsg) {
         if (!page.currentConv || page.generating) return
+        page._reloadSeq++
         page.generating = true
         page.streamingId = ""
         page.streamContent = ""
         page.streamReasoning = ""
+        chatList.stickToEnd = true
+        page.pinChatToEnd()
         page.startWhenModelReady(
             { "parent_id": assistantMsg.parent_id, "content": "", "params": paramsDrawer.params })
     }
@@ -566,29 +658,39 @@ Item {
             if (name === "chat.token" && page.currentConv && payload.conv_id === page.currentConv.id) {
                 if (payload.error) {
                     page.errorText = payload.error
+                    page._reloadSeq++
                     page.generating = false
                     page.streamingId = ""
+                    page.streamContent = ""
+                    page.streamReasoning = ""
                     page.reloadMessagesSoon()
                     return
                 }
+                if (payload.message_id && !page.streamingId && page.generating)
+                    page.beginStreamingMessage(payload.message_id)
                 if (payload.replace || payload.snapshot !== undefined || payload.reasoning_snapshot !== undefined) {
                     if (payload.snapshot !== undefined)
                         page.streamContent = payload.snapshot
                     if (payload.reasoning_snapshot !== undefined)
                         page.streamReasoning = payload.reasoning_snapshot
-                    if (followTimer.running === false) followTimer.start()
+                    if (chatList.stickToEnd && followTimer.running === false) followTimer.start()
                 } else if (payload.delta || payload.reasoning_delta) {
                     if (payload.delta) page.streamContent += payload.delta
                     if (payload.reasoning_delta) page.streamReasoning += payload.reasoning_delta
-                    if (followTimer.running === false) followTimer.start()
+                    if (chatList.stickToEnd && followTimer.running === false) followTimer.start()
                 }
                 if ((payload.reasoning_delta || payload.reasoning_snapshot) && page.streamingId)
                     page.setReasoningExpanded(page.streamingId, true)
                 if (payload.done) {
+                    var doneId = page.streamingId || payload.message_id || ""
+                    page._reloadSeq++
+                    page.commitStreamedMessage(doneId, page.streamContent, page.streamReasoning, payload.stats || null)
                     page.generating = false
+                    page.streamingId = ""
+                    page.streamContent = ""
+                    page.streamReasoning = ""
                     page.lastStats = payload.stats || null
-                    chatList.stickToEnd = true
-                    page.pinChatToEnd()
+                    if (chatList.stickToEnd) page.pinChatToEnd()
                     page.reloadMessagesSoon()
                 }
             }
@@ -616,25 +718,34 @@ Item {
         interval: 150
         onTriggered: {
             if (!page.currentConv) return
-            var sid = page.streamingId
-            var sc = page.streamContent
-            var sr = page.streamReasoning
-            var keepStream = page.generating && sid !== ""
-            page.api.get("/api/v1/chat/" + page.currentConv.id + "/messages", function(st, data) {
-                if (st !== 200) return
-                page.messages = (data && data.messages) || []
+            var cid = page.currentConv.id
+            var seq = ++page._reloadSeq
+            page.api.get("/api/v1/chat/" + cid + "/messages", function(st, data) {
+                if (st !== 200 || !page.currentConv || page.currentConv.id !== cid || seq !== page._reloadSeq) return
+                var fetched = (data && data.messages) ? data.messages.slice() : []
+                var keepStream = page.generating && page.streamingId !== ""
+                if (keepStream) {
+                    var hasStreamMsg = false
+                    for (var i = 0; i < fetched.length; i++) {
+                        if (fetched[i] && fetched[i].id === page.streamingId) { hasStreamMsg = true; break }
+                    }
+                    if (!hasStreamMsg) {
+                        var parentId = fetched.length > 0 ? fetched[fetched.length - 1].id : ""
+                        fetched.push({
+                            "id": page.streamingId, "conv_id": cid, "parent_id": parentId,
+                            "role": "assistant", "content": "", "reasoning": "",
+                            "created_at": new Date().toISOString()
+                        })
+                    }
+                }
+                page.messages = fetched
                 page.chain = page.buildChain(page.latestLeaf())
-                if (keepStream && page.generating) {
-                    page.streamingId = sid
-                    page.streamContent = sc
-                    page.streamReasoning = sr
-                } else {
+                if (!keepStream) {
                     page.streamingId = ""
                     page.streamContent = ""
                     page.streamReasoning = ""
                 }
-                chatList.stickToEnd = true
-                page.pinChatToEnd()
+                if (chatList.stickToEnd) page.pinChatToEnd()
             })
         }
     }
@@ -654,24 +765,14 @@ Item {
         }
     }
 
-    // Pin to the last pixel of the last bubble. positionViewAtEnd() aligns
-    // the last *item* into view, which for a tall reasoning+answer message
-    // shows the top of that bubble (the jump after reasoning finishes).
+    // Pin to the exact bottom of the messages Flickable when stickToEnd is active.
     function pinChatToEnd() {
         if (page._pinningChat) return
         page._pinningChat = true
         Qt.callLater(function() {
             page._pinningChat = false
-            if (!chatList || chatList.count < 1) return
-            if (!(chatList.stickToEnd || page.generating)) return
-            var maxY = chatList.lastMessageMaxY()
-            if (maxY === undefined) {
-                chatList.positionViewAtIndex(chatList.count - 1, ListView.End)
-                maxY = chatList.lastMessageMaxY()
-            }
-            if (maxY !== undefined)
-                chatList.contentY = maxY
-            chatList.clampToLastMessage()
+            if (!chatList || !chatList.stickToEnd || chatVBar.pressed || chatList.draggingVertically) return
+            chatList.scrollToEnd()
         })
     }
 
@@ -827,87 +928,141 @@ Item {
                     y: 0
                 }
 
-            ListView {
+            Flickable {
                 id: chatList
                 anchors.fill: parent
                 clip: true
-                spacing: 10
-                topMargin: 12
-                bottomMargin: 12
+                contentWidth: width
+                contentHeight: msgColumn.height + padTop + padBottom
                 boundsBehavior: Flickable.StopAtBounds
                 boundsMovement: Flickable.StopAtBounds
-                model: page.chain
+                flickableDirection: Flickable.VerticalFlick
+                ScrollBar.vertical: ScrollBar {
+                    id: chatVBar
+                    onPressedChanged: if (!pressed && chatList.stickToEnd) chatList.scrollToEnd()
+                }
+                readonly property int padTop: 12
+                readonly property int padBottom: 12
                 property bool stickToEnd: true
-                property bool _clamping: false
+                property bool _programmaticScroll: false
+                property bool _clampScheduled: false
+                property real _lastContentY: 0
+                property real _lastContentHeight: 0
+                readonly property int count: msgRepeater.count
 
-                // ListView estimates contentHeight from average delegate
-                // height, so Flickable's own end is past the last bubble.
-                // Clamp to the last instantiated item's bottom instead.
-                function lastMessageMaxY() {
-                    if (count < 1)
-                        return originY
-                    var last = itemAtIndex(count - 1)
-                    if (!last || last.height <= 0)
-                        return undefined
-                    return Math.max(originY, last.y + last.height + bottomMargin - height)
+                function maxContentY() {
+                    return Math.max(0, contentHeight - height)
                 }
 
-                function clampToLastMessage() {
-                    if (_clamping)
-                        return
-                    var maxY = lastMessageMaxY()
-                    if (maxY === undefined)
-                        return
+                function scrollToEnd() {
+                    var target = maxContentY()
+                    _programmaticScroll = true
+                    if (moving) cancelFlick()
+                    contentY = target
+                    _lastContentY = target
+                    _programmaticScroll = false
+                }
+
+                function clampBounds() {
+                    var maxY = maxContentY()
                     if (contentY > maxY) {
-                        _clamping = true
-                        cancelFlick()
+                        _programmaticScroll = true
+                        if (moving) cancelFlick()
                         contentY = maxY
-                        _clamping = false
+                        _lastContentY = maxY
+                        _programmaticScroll = false
+                    } else if (contentY < 0) {
+                        _programmaticScroll = true
+                        if (moving) cancelFlick()
+                        contentY = 0
+                        _lastContentY = 0
+                        _programmaticScroll = false
                     }
                 }
 
-                function atLastMessage() {
-                    var maxY = lastMessageMaxY()
-                    if (maxY === undefined)
-                        return atYEnd
-                    return contentY >= maxY - 1
+                function scheduleClampBounds() {
+                    if (_clampScheduled) return
+                    _clampScheduled = true
+                    Qt.callLater(function() {
+                        _clampScheduled = false
+                        if (!chatList) return
+                        if (chatList.stickToEnd && !chatVBar.pressed && !chatList.draggingVertically)
+                            chatList.scrollToEnd()
+                        else
+                            chatList.clampBounds()
+                    })
                 }
 
-                onContentYChanged: clampToLastMessage()
+                onContentYChanged: {
+                    var prevY = _lastContentY
+                    _lastContentY = contentY
+                    if (_programmaticScroll) return
+                    var maxY = maxContentY()
+                    if (maxY <= 0) {
+                        if (contentY !== 0) {
+                            _programmaticScroll = true
+                            contentY = 0
+                            _lastContentY = 0
+                            _programmaticScroll = false
+                        }
+                        stickToEnd = true
+                        return
+                    }
+                    if (contentY > maxY) {
+                        _programmaticScroll = true
+                        if (moving) cancelFlick()
+                        contentY = maxY
+                        _lastContentY = maxY
+                        _programmaticScroll = false
+                        stickToEnd = true
+                        return
+                    }
+                    if (contentY < prevY && contentY < maxY - 2) {
+                        stickToEnd = false
+                    } else if (contentY >= maxY - 24) {
+                        stickToEnd = true
+                    } else {
+                        stickToEnd = false
+                    }
+                }
+
                 onContentHeightChanged: {
-                    clampToLastMessage()
-                    if (stickToEnd || page.generating) page.pinChatToEnd()
-                }
-                onCountChanged: if (stickToEnd || page.generating) page.pinChatToEnd()
-                onHeightChanged: if (stickToEnd || page.generating) page.pinChatToEnd()
-                onMovementEnded: stickToEnd = atLastMessage()
-
-                add: Transition {
-                    NumberAnimation { property: "opacity"; from: 0; to: 1; duration: AppTheme.motion; easing.type: Easing.OutCubic }
-                }
-
-                EmptyState {
-                    visible: page.chain.length === 0
-                    anchors.centerIn: parent
-                    icon: "◎"
-                    title: page.messagesLoading ? "Opening conversation…" : page.currentConv ? "Start the conversation" : "Select or create a chat"
-                    hint: page.currentConv ? "Your selected model will load when you send the first message."
-                        : page.chatModels().length ? "Create a chat with a local model, or browse models to get started."
-                        : "No chat models yet. Embedding models load from Library and serve /v1/embeddings via Developer API — or browse for a chat GGUF."
-                    actionText: page.currentConv ? "" : (page.chatModels().length ? "New chat" : "Browse models")
-                    onActionTriggered: {
-                        if (page.chatModels().length) page.newConversation()
-                        else page.openLibrary()
+                    var grew = contentHeight >= _lastContentHeight
+                    _lastContentHeight = contentHeight
+                    if (grew) {
+                        if (stickToEnd && !chatVBar.pressed && !draggingVertically) scrollToEnd()
+                    } else {
+                        scheduleClampBounds()
                     }
                 }
+                onHeightChanged: {
+                    if (stickToEnd && !chatVBar.pressed && !draggingVertically) scrollToEnd()
+                    else scheduleClampBounds()
+                }
+                onDraggingVerticallyChanged: {
+                    if (!draggingVertically && stickToEnd) scrollToEnd()
+                }
 
-                delegate: Item {
-                    id: msgWrap
+                Column {
+                    id: msgColumn
+                    x: 0
+                    y: chatList.padTop
                     width: chatList.width
-                    implicitHeight: msgCol.implicitHeight
-                    height: implicitHeight
-                    property int colWidth: Math.min(760, Math.max(280, chatList.width - 48))
-                    onHeightChanged: if (ListView.view) ListView.view.forceLayout()
+                    spacing: 10
+
+                    Repeater {
+                        id: msgRepeater
+                        model: chainModel
+                        delegate: Item {
+                            id: msgWrap
+                            required property string msgId
+                            readonly property var msg: page.chainMessagesById[msgId] || ({})
+                            readonly property bool isStreamingThis: page.streamingId !== "" && page.streamingId === msgId
+                            readonly property bool isActivelyGeneratingThis: page.generating && isStreamingThis
+                            width: msgColumn.width
+                            implicitHeight: msgCol.implicitHeight
+                            height: implicitHeight
+                            property int colWidth: Math.min(760, Math.max(280, chatList.width - 48))
 
                     ColumnLayout {
                         id: msgCol
@@ -919,37 +1074,37 @@ Item {
                     RowLayout {
                         Layout.fillWidth: true
                         Label {
-                            text: modelData.role === "user" ? "You" : (page.currentConv ? modelName() : "Assistant")
+                            text: msgWrap.msg.role === "user" ? "You" : (page.currentConv ? modelName() : "Assistant")
                             function modelName() {
                                 for (var i = 0; i < page.library.length; i++)
                                     if (page.library[i].id === page.currentConv.model_id) return page.library[i].alias
                                 return "Assistant"
                             }
-                            color: modelData.role === "user" ? AppTheme.accent : AppTheme.text
+                            color: msgWrap.msg.role === "user" ? AppTheme.accent : AppTheme.text
                             font.weight: Font.DemiBold
                             font.pixelSize: AppTheme.fontSmall
                         }
                         Label {
-                            visible: page.siblingsOf(modelData).length > 0
-                            text: "⑂ " + (1 + page.siblingsOf(modelData).length) + " branches"
+                            visible: page.siblingsOf(msgWrap.msg).length > 0
+                            text: "⑂ " + (1 + page.siblingsOf(msgWrap.msg).length) + " branches"
                             color: AppTheme.textFaint
                             font.pixelSize: AppTheme.fontSmall
-                            MouseArea { anchors.fill: parent; onClicked: branchSheet.openFor(modelData) }
+                            MouseArea { anchors.fill: parent; onClicked: branchSheet.openFor(msgWrap.msg) }
                         }
                         Item { Layout.fillWidth: true }
                         AppButton {
                             flat: true; text: "Copy"
-                            onClicked: { copyArea.text = modelData.content; copyArea.selectAll(); copyArea.copy() }
+                            onClicked: { copyArea.text = msgWrap.msg.content || ""; copyArea.selectAll(); copyArea.copy() }
                         }
                         AppButton {
-                            flat: true; visible: modelData.role === "assistant"
+                            flat: true; visible: msgWrap.msg.role === "assistant"
                             text: "Regenerate"
-                            onClicked: page.regenerate(modelData)
+                            onClicked: page.regenerate(msgWrap.msg)
                         }
                         AppButton {
-                            flat: true; visible: modelData.role === "user"
+                            flat: true; visible: msgWrap.msg.role === "user"
                             text: "Edit"
-                            onClicked: { editDialog.targetMsg = modelData; editDialog.open() }
+                            onClicked: { editDialog.targetMsg = msgWrap.msg; editDialog.open() }
                         }
                     }
 
@@ -962,25 +1117,25 @@ Item {
                         Rectangle {
                             Layout.alignment: Qt.AlignTop
                             width: 28; height: 28; radius: 14
-                            color: modelData.role === "user" ? AppTheme.accent : AppTheme.surfaceHi
-                            border.color: modelData.id === page.streamingId ? AppTheme.accent
-                                : modelData.role === "user" ? AppTheme.accent : AppTheme.border
+                            color: msgWrap.msg.role === "user" ? AppTheme.accent : AppTheme.surfaceHi
+                            border.color: msgWrap.isActivelyGeneratingThis ? AppTheme.accent
+                                : msgWrap.msg.role === "user" ? AppTheme.accent : AppTheme.border
                             SequentialAnimation on opacity {
-                                running: modelData.id === page.streamingId
+                                running: msgWrap.isActivelyGeneratingThis
                                 loops: Animation.Infinite
                                 NumberAnimation { to: 0.45; duration: AppTheme.motionPulse }
                                 NumberAnimation { to: 1.0; duration: AppTheme.motionPulse }
                             }
                             Text {
                                 anchors.centerIn: parent
-                                text: modelData.role === "user" ? "Y"
+                                text: msgWrap.msg.role === "user" ? "Y"
                                     : ((page.currentConv ? modelName() : "A").substring(0, 1).toUpperCase())
                                 function modelName() {
                                     for (var i = 0; i < page.library.length; i++)
                                         if (page.library[i].id === page.currentConv.model_id) return page.library[i].alias
                                     return "Assistant"
                                 }
-                                color: modelData.role === "user" ? AppTheme.onAccent : AppTheme.textDim
+                                color: msgWrap.msg.role === "user" ? AppTheme.onAccent : AppTheme.textDim
                                 font.weight: Font.Bold
                                 font.pixelSize: 12
                             }
@@ -992,8 +1147,8 @@ Item {
                             Layout.preferredHeight: bubbleCol.implicitHeight + 20
                             Layout.minimumHeight: bubbleCol.implicitHeight + 20
                             radius: AppTheme.radius
-                            color: modelData.role === "user" ? Qt.alpha(AppTheme.accent, 0.14) : AppTheme.surface
-                            border.color: modelData.role === "user" ? Qt.alpha(AppTheme.accent, 0.45) : AppTheme.border
+                            color: msgWrap.msg.role === "user" ? Qt.alpha(AppTheme.accent, 0.14) : AppTheme.surface
+                            border.color: msgWrap.msg.role === "user" ? Qt.alpha(AppTheme.accent, 0.45) : AppTheme.border
 
                             ColumnLayout {
                                 id: bubbleCol
@@ -1007,15 +1162,15 @@ Item {
                                     Layout.fillWidth: true
                                     visible: msgReasoning() !== ""
                                     function msgReasoning() {
-                                        return modelData.id === page.streamingId
-                                            ? page.streamReasoning : (modelData.reasoning || "")
+                                        return msgWrap.isStreamingThis
+                                            ? page.streamReasoning : (msgWrap.msg.reasoning || "")
                                     }
                                     spacing: 2
                                     Rectangle {
                                         Layout.fillWidth: true
                                         height: 1
-                                        visible: page.reasoningExpanded(modelData.id) || opacity > 0.01
-                                        opacity: page.reasoningExpanded(modelData.id) ? 1 : 0
+                                        visible: page.reasoningExpanded(msgWrap.msgId) || opacity > 0.01
+                                        opacity: page.reasoningExpanded(msgWrap.msgId) ? 1 : 0
                                         color: AppTheme.border
                                         Behavior on opacity { NumberAnimation { duration: AppTheme.motion; easing.type: Easing.OutCubic } }
                                     }
@@ -1024,16 +1179,16 @@ Item {
                                         Layout.fillWidth: true
                                         spacing: 6
                                         Label {
-                                            text: (page.reasoningExpanded(modelData.id) ? "▾" : "▸") + " Reasoning"
+                                            text: (page.reasoningExpanded(msgWrap.msgId) ? "▾" : "▸") + " Reasoning"
                                             color: AppTheme.textFaint
                                             font.pixelSize: AppTheme.fontSmall
                                             font.weight: Font.Medium
                                         }
                                         Label {
-                                            visible: !page.reasoningExpanded(modelData.id)
+                                            visible: !page.reasoningExpanded(msgWrap.msgId)
                                             Layout.fillWidth: true
-                                            text: page.reasoningPreview(modelData.id === page.streamingId
-                                                ? page.streamReasoning : (modelData.reasoning || ""))
+                                            text: page.reasoningPreview(msgWrap.isStreamingThis
+                                                ? page.streamReasoning : (msgWrap.msg.reasoning || ""))
                                             color: AppTheme.textFaint
                                             font.italic: true
                                             font.pixelSize: AppTheme.fontSmall
@@ -1042,23 +1197,23 @@ Item {
                                         Item { Layout.fillWidth: true }
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         TapHandler {
-                                            onTapped: page.toggleReasoning(modelData.id)
+                                            onTapped: page.toggleReasoning(msgWrap.msgId)
                                         }
                                     }
                                     Label {
                                         Layout.fillWidth: true
-                                        visible: page.reasoningExpanded(modelData.id) || opacity > 0.01
-                                        opacity: page.reasoningExpanded(modelData.id) ? 1 : 0
-                                        text: (modelData.id === page.streamingId
-                                            ? page.streamReasoning : modelData.reasoning) || ""
+                                        visible: page.reasoningExpanded(msgWrap.msgId) || opacity > 0.01
+                                        opacity: page.reasoningExpanded(msgWrap.msgId) ? 1 : 0
+                                        text: (msgWrap.isStreamingThis
+                                            ? page.streamReasoning : msgWrap.msg.reasoning) || ""
                                         wrapMode: Text.WordWrap
                                         color: AppTheme.textDim
                                         font.pixelSize: AppTheme.fontSmall
                                         Behavior on opacity { NumberAnimation { duration: AppTheme.motion; easing.type: Easing.OutCubic } }
                                     }
                                     Label {
-                                        visible: page.reasoningExpanded(modelData.id) || opacity > 0.01
-                                        opacity: page.reasoningExpanded(modelData.id) ? 1 : 0
+                                        visible: page.reasoningExpanded(msgWrap.msgId) || opacity > 0.01
+                                        opacity: page.reasoningExpanded(msgWrap.msgId) ? 1 : 0
                                         text: "▴ Collapse reasoning"
                                         color: AppTheme.textFaint
                                         font.pixelSize: AppTheme.fontSmall
@@ -1066,7 +1221,7 @@ Item {
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         TapHandler {
                                             onTapped: {
-                                                page.toggleReasoning(modelData.id)
+                                                page.toggleReasoning(msgWrap.msgId)
                                                 chatList.stickToEnd = true
                                                 page.pinChatToEnd()
                                             }
@@ -1076,11 +1231,11 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    visible: modelData.id === page.streamingId && page.streamContent === ""
+                                    visible: msgWrap.isActivelyGeneratingThis && page.streamContent === ""
                                     spacing: 6
                                     BusyIndicator { running: true; implicitWidth: 16; implicitHeight: 16 }
                                     Label {
-                                        text: (modelData.id === page.streamingId ? page.streamReasoning : (modelData.reasoning || "")) !== "" ? "Thinking…" : "Waiting for first token…"
+                                        text: (msgWrap.isStreamingThis ? page.streamReasoning : (msgWrap.msg.reasoning || "")) !== "" ? "Thinking…" : "Waiting for first token…"
                                         color: AppTheme.textFaint
                                         font.italic: true
                                         font.pixelSize: AppTheme.fontSmall
@@ -1089,15 +1244,15 @@ Item {
 
                                 ChatMessageContent {
                                     Layout.fillWidth: true
-                                    visible: (modelData.id === page.streamingId ? page.streamContent : modelData.content) !== ""
-                                    content: modelData.id === page.streamingId ? page.streamContent : modelData.content
-                                    streaming: modelData.id === page.streamingId
+                                    visible: (msgWrap.isStreamingThis ? page.streamContent : (msgWrap.msg.content || "")) !== ""
+                                    content: msgWrap.isStreamingThis ? page.streamContent : (msgWrap.msg.content || "")
+                                    streaming: msgWrap.isActivelyGeneratingThis
                                 }
 
                                 Label {
                                     Layout.fillWidth: true
-                                    visible: (modelData.error || "") !== ""
-                                    text: "⚠ " + modelData.error
+                                    visible: (msgWrap.msg.error || "") !== ""
+                                    text: "⚠ " + msgWrap.msg.error
                                     color: AppTheme.danger
                                     font.pixelSize: AppTheme.fontSmall
                                     wrapMode: Text.WordWrap
@@ -1106,6 +1261,23 @@ Item {
                         }
                     }
                 }
+                        }
+                    }
+                }
+            }
+
+            EmptyState {
+                visible: page.chain.length === 0
+                anchors.centerIn: parent
+                icon: "◎"
+                title: page.messagesLoading ? "Opening conversation…" : page.currentConv ? "Start the conversation" : "Select or create a chat"
+                hint: page.currentConv ? "Your selected model will load when you send the first message."
+                    : page.chatModels().length ? "Create a chat with a local model, or browse models to get started."
+                    : "No chat models yet. Embedding models load from Library and serve /v1/embeddings via Developer API — or browse for a chat GGUF."
+                actionText: page.currentConv ? "" : (page.chatModels().length ? "New chat" : "Browse models")
+                onActionTriggered: {
+                    if (page.chatModels().length) page.newConversation()
+                    else page.openLibrary()
                 }
             }
             }
@@ -1564,7 +1736,13 @@ Item {
         }
         onAccepted: if (targetMsg) {
             if (page.generating) return
+            page._reloadSeq++
             page.generating = true
+            page.streamingId = ""
+            page.streamContent = ""
+            page.streamReasoning = ""
+            chatList.stickToEnd = true
+            page.pinChatToEnd()
             page.startWhenModelReady(
                 { "parent_id": targetMsg.parent_id, "content": editArea.text, "params": paramsDrawer.params })
         }
