@@ -230,6 +230,23 @@ Item {
         return null
     }
 
+    function hasMTPModel(m) {
+        if (!m) return false
+        var k = modelKind(m)
+        if (k === "speculative_draft" || k === "embedding" || k === "reranker") return false
+        if (m.ui_summary && m.ui_summary.has_mtp) return true
+        var meta = m.metadata || {}
+        return !!(meta.has_mtp || (meta.nextn_predict_layers || 0) > 0)
+    }
+
+    function nextnLayers(m) {
+        if (!m) return 0
+        if (m.ui_summary && (m.ui_summary.nextn_predict_layers || 0) > 0)
+            return m.ui_summary.nextn_predict_layers
+        var meta = m.metadata || {}
+        return Number(meta.nextn_predict_layers || 0)
+    }
+
     function modelBadges(m) {
         if (!m) return []
         if (m.ui_summary && m.ui_summary.badges && m.ui_summary.badges.length > 0)

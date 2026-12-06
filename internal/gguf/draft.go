@@ -123,11 +123,19 @@ func NextnPredictLayers(arch string, raw map[string]any) uint32 {
 			}
 		}
 	}
-	// Suffix scan — some forks use slightly different arch spellings.
+	// Suffix scan — some forks use slightly different arch or MTP key spellings.
 	for k, v := range raw {
 		lk := strings.ToLower(k)
-		if strings.HasSuffix(lk, ".nextn_predict_layers") || lk == "nextn_predict_layers" {
-			if n, ok := toUint32(v); ok {
+		switch {
+		case strings.HasSuffix(lk, ".nextn_predict_layers"),
+			lk == "nextn_predict_layers",
+			strings.HasSuffix(lk, ".num_nextn_predict_layers"),
+			lk == "num_nextn_predict_layers",
+			strings.HasSuffix(lk, ".mtp_layers"),
+			strings.HasSuffix(lk, ".mtp.layers"),
+			strings.HasSuffix(lk, ".mtp_num_layers"),
+			strings.HasSuffix(lk, ".n_mtp_layers"):
+			if n, ok := toUint32(v); ok && n > 0 {
 				return n
 			}
 		}
@@ -145,7 +153,8 @@ func HasNextnTensors(raw map[string]any) bool {
 	}
 	for k := range raw {
 		lk := strings.ToLower(k)
-		if strings.HasSuffix(lk, ".nextn_predict_layers") || lk == "nextn_predict_layers" {
+		if strings.HasSuffix(lk, ".nextn_predict_layers") || lk == "nextn_predict_layers" ||
+			strings.HasSuffix(lk, ".num_nextn_predict_layers") || lk == "num_nextn_predict_layers" {
 			continue
 		}
 		if strings.HasPrefix(lk, "nextn.") || strings.Contains(lk, ".nextn.") {
@@ -153,6 +162,95 @@ func HasNextnTensors(raw map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// DetectMTPTensors inspects a GGUF tensor table for embedded Multi-Token
+// Prediction (NextN / MTP) head tensors such as nextn.pre_projection,
+// blk.N.nextn.eh_proj, blk.N.nextn.enorm, or mtp.* tensors.
+func DetectMTPTensors(tensors []Tensor) (hasMTP bool, layers uint32) {
+	seenBlk := map[string]bool{}
+	for _, t := range tensors {
+		lower := strings.ToLower(strings.TrimSpace(t.Name))
+		if lower == "" {
+			continue
+		}
+		isMTP := strings.HasPrefix(lower, "nextn.") ||
+			strings.Contains(lower, ".nextn.") ||
+			strings.Contains(lower, ".nextn_") ||
+			strings.HasPrefix(lower, "mtp.") ||
+			strings.Contains(lower, ".mtp.")
+		if !isMTP {
+			continue
+		}
+		hasMTP = true
+		// Track distinct layer indices when written as blk.<N>.nextn.* or nextn.<N>.*
+		if rest, ok := strings.CutPrefix(lower, "blk."); ok {
+			if idx, _, ok := strings.Cut(rest, "."); ok && isDigits(idx) {
+				seenBlk["blk:"+idx] = true
+			}
+		} else if rest, ok := strings.CutPrefix(lower, "nextn."); ok {
+			if idx, _, ok := strings.Cut(rest, "."); ok && isDigits(idx) {
+				seenBlk["nextn:"+idx] = true
+			}
+		} else if rest, ok := strings.CutPrefix(lower, "mtp."); ok {
+			if idx, _, ok := strings.Cut(rest, "."); ok && isDigits(idx) {
+				seenBlk["mtp:"+idx] = true
+			}
+		}
+	}
+	if !hasMTP {
+		return false, 0
+	}
+	if len(seenBlk) > 0 {
+		return true, uint32(len(seenBlk))
+	}
+	return true, 1
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// DetectMTPFiles inspects KV metadata and tensor tables across all model shards
+// (reading headers only — no weight payloads) to detect built-in MTP heads.
+func DetectMTPFiles(paths []string, md *Metadata) (hasMTP bool, layers uint32) {
+	if md != nil {
+		if md.NextnPredictLayers > 0 {
+			hasMTP = true
+			layers = md.NextnPredictLayers
+		} else if md.HasMTP {
+			hasMTP = true
+		}
+	}
+	if hasMTP && layers > 0 {
+		return true, layers
+	}
+	var all []Tensor
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		ts, _, err := ListTensors(p)
+		if err != nil || len(ts) == 0 {
+			continue
+		}
+		all = append(all, ts...)
+	}
+	if found, n := DetectMTPTensors(all); found {
+		hasMTP = true
+		if n > layers {
+			layers = n
+		}
+	}
+	return hasMTP, layers
 }
 
 // HasSpeculativeDraftKeys detects draft-only GGUF metadata keys written by

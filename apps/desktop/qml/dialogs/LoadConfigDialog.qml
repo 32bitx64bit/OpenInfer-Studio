@@ -62,7 +62,7 @@ Dialog {
         "rope_scaling": "", "alias": "", "raw_args": "",
         "jinja": false, "no_mmproj": false, "no_mmproj_offload": false,
         "reasoning_preserve": null,
-        "draft_model": "", "draft_max": 0, "draft_min": 0, "spec_type": "",
+        "draft_model": "", "draft_max": 0, "draft_min": 0, "draft_p_min": 0, "spec_type": "",
         "embedding": false, "pooling": "",
         "runtime_id": "",
         "save_on_success": true
@@ -111,8 +111,11 @@ Dialog {
     }
     readonly property bool hasMTP: {
         if (root.isEmbedding) return false
-        if (!root.model || !root.model.metadata) return false
-        return !!root.model.metadata.has_mtp
+        if (root.estimate && root.estimate.has_mtp) return true
+        if (!root.model) return false
+        if (root.model.ui_summary && root.model.ui_summary.has_mtp) return true
+        if (!root.model.metadata) return false
+        return !!(root.model.metadata.has_mtp || (root.model.metadata.nextn_predict_layers || 0) > 0)
     }
     readonly property bool hasEngram: {
         if (root.estimate && (root.estimate.engram_bytes || 0) > 0) return true
@@ -220,6 +223,7 @@ Dialog {
             "draft_model": "",
             "draft_max": defaultMTP ? 2 : 0,
             "draft_min": 0,
+            "draft_p_min": 0,
             "spec_type": defaultMTP ? "draft-mtp" : "",
             "embedding": embedder,
             "pooling": embedder ? root.defaultPooling(meta) : "",
@@ -1115,6 +1119,9 @@ Dialog {
                                     root.setSetting("draft_max", 2)
                             } else if (root.settings.spec_type === "draft-mtp") {
                                 root.setSetting("spec_type", "")
+                                root.setSetting("draft_max", 0)
+                                root.setSetting("draft_min", 0)
+                                root.setSetting("draft_p_min", 0)
                             }
                         }
                     }
@@ -1185,12 +1192,26 @@ Dialog {
                     Layout.fillWidth: true
                     visible: root.speculativeEnabled && !root.isEmbedding
                     label: "Draft tokens (max)"
-                    hint: "Max tokens drafted per step. 0 = runtime default (typically 3–16)."
+                    hint: "Max tokens drafted per step. 0 = runtime default (typically 2–16)."
                     argName: "--spec-draft-n-max"
                     AppSpinBox {
                         from: 0; to: 64; editable: true
                         value: root.settings.draft_max || 0
                         onValueModified: root.setSetting("draft_max", value)
+                    }
+                }
+
+                FormField {
+                    Layout.fillWidth: true
+                    visible: root.speculativeEnabled && !root.isEmbedding
+                    label: "Min confidence cutoff"
+                    hint: "Early-exit probability threshold for drafting (0 = off; e.g. 0.80 with higher draft_max)."
+                    argName: "--spec-draft-p-min"
+                    SliderSpin {
+                        width: parent.width
+                        from: 0; to: 0.95; stepSize: 0.05; decimals: 2
+                        value: root.settings.draft_p_min || 0
+                        onEdited: function(v) { root.setSetting("draft_p_min", v) }
                     }
                 }
 

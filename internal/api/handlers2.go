@@ -225,6 +225,10 @@ func decodeSettings(w http.ResponseWriter, r *http.Request) (instances.LoadSetti
 		writeErr(w, 400, "draft_min out of range", nil)
 		return s, false
 	}
+	if s.DraftPMin < 0 || s.DraftPMin > 1 {
+		writeErr(w, 400, "draft_p_min out of range", nil)
+		return s, false
+	}
 	if s.LoopCount < 0 || s.LoopCount > 64 {
 		writeErr(w, 400, "loop_count out of range", nil)
 		return s, false

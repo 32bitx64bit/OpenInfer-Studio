@@ -124,3 +124,15 @@ func TestParseCapabilitiesEngramOffload(t *testing.T) {
 		t.Fatal("expected --tensor-read-lazy to satisfy SupportsEngramOffload")
 	}
 }
+
+func TestParseCapabilitiesDraftPMin(t *testing.T) {
+	help := fakeHelp + "\n  --spec-type TYPE\n  --spec-draft-p-min P\n"
+	caps := ParseCapabilities(help)
+	if !SupportsFlag(caps, help, "--spec-draft-p-min") {
+		t.Fatal("expected --spec-draft-p-min to be supported")
+	}
+	legacy := fakeHelp + "\n  --draft-p-min P\n"
+	if !SupportsFlag(ParseCapabilities(legacy), legacy, "--draft-p-min") {
+		t.Fatal("expected legacy --draft-p-min to be supported")
+	}
+}

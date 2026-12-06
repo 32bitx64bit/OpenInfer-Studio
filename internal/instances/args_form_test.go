@@ -192,3 +192,49 @@ func TestParallelWarnWithDraft(t *testing.T) {
 		t.Errorf("expected parallel warning, got %v", br.Warnings)
 	}
 }
+
+func TestBuiltinMTPWithDraftPMinAndParallelWarn(t *testing.T) {
+	help := newHelp + "--spec-draft-p-min P                    min draft probability\n"
+	caps := append(append([]string{}, newCaps...), "draft-p-min")
+
+	s := DefaultSettings()
+	s.SpecType = "draft-mtp"
+	s.DraftMax = 8
+	s.DraftPMin = 0.8
+	s.Parallel = 4
+	br := BuildArgs(s, "/m.gguf", "", caps, help, "127.0.0.1", 1, "k")
+
+	if got := argVal(t, br.Args, "--spec-type"); got != "draft-mtp" {
+		t.Errorf("spec-type = %q, want draft-mtp", got)
+	}
+	if got := argVal(t, br.Args, "--spec-draft-n-max"); got != "8" {
+		t.Errorf("spec-draft-n-max = %q, want 8", got)
+	}
+	if got := argVal(t, br.Args, "--spec-draft-p-min"); got != "0.8" {
+		t.Errorf("spec-draft-p-min = %q, want 0.8", got)
+	}
+	foundRes := false
+	for _, r := range br.Resolutions {
+		if r.Setting == "Built-in MTP" {
+			foundRes = true
+		}
+	}
+	if !foundRes {
+		t.Errorf("expected Built-in MTP resolution, got %+v", br.Resolutions)
+	}
+	foundParWarn := false
+	for _, w := range br.Warnings {
+		if strings.Contains(w, "parallel") {
+			foundParWarn = true
+		}
+	}
+	if !foundParWarn {
+		t.Errorf("expected parallel > 1 warning for built-in MTP, got %v", br.Warnings)
+	}
+
+	// Unsupported --spec-draft-p-min is cleanly skipped with a warning.
+	brNoPMin := BuildArgs(s, "/m.gguf", "", newCaps, newHelp, "127.0.0.1", 1, "k")
+	if strings.Contains(strings.Join(brNoPMin.Args, " "), "draft-p-min") {
+		t.Errorf("unsupported draft-p-min must be omitted: %v", brNoPMin.Args)
+	}
+}

@@ -101,16 +101,22 @@ func EstimateModel(mdl *models.Model, s LoadSettings, vram, ramAvail uint64) (Es
 		EmbeddingLength       uint32           `json:"embedding_length"`
 		HasVision             bool             `json:"has_vision"`
 		HasAudio              bool             `json:"has_audio"`
+		HasMTP                bool             `json:"has_mtp"`
+		NextnPredictLayers    uint32           `json:"nextn_predict_layers"`
+		SpeculativeDraft      bool             `json:"speculative_draft"`
+		IsEmbedding           bool             `json:"is_embedding"`
+		IsReranker            bool             `json:"is_reranker"`
 		Loop                  *gguf.LoopInfo   `json:"loop"`
 		Engram                *gguf.EngramInfo `json:"engram"`
 	}
 	_ = json.Unmarshal(mdl.Metadata, &meta)
 
 	// Prefer a live GGUF header parse for architecture/KV fields. Library
-	// metadata_json can lag behind parser improvements (SWA, hybrid, looped, engram, etc.).
+	// metadata_json can lag behind parser improvements (SWA, hybrid, looped, engram, mtp, etc.).
 	var liveMD *gguf.Metadata
 	if mdl.PrimaryPath != "" {
 		if md, err := gguf.ParseFile(mdl.PrimaryPath); err == nil {
+			md.ApplySpeculativeFlags(mdl.PrimaryPath)
 			liveMD = md
 			if md.BlockCount > 0 {
 				meta.BlockCount = md.BlockCount
@@ -140,6 +146,15 @@ func EstimateModel(mdl *models.Model, s LoadSettings, vram, ramAvail uint64) (Es
 			}
 			if md.Loop != nil {
 				meta.Loop = md.Loop
+			}
+			if md.HasMTP {
+				meta.HasMTP = true
+			}
+			if md.NextnPredictLayers > meta.NextnPredictLayers {
+				meta.NextnPredictLayers = md.NextnPredictLayers
+			}
+			if md.SpeculativeDraft {
+				meta.SpeculativeDraft = true
 			}
 		}
 	}
@@ -214,5 +229,19 @@ func EstimateModel(mdl *models.Model, s LoadSettings, vram, ramAvail uint64) (Es
 		NoMmproj: s.NoMmproj, NoMmprojOffload: s.NoMmprojOffload,
 		FlashAttention: s.FlashAttention,
 	})
+	if !meta.SpeculativeDraft && !meta.IsEmbedding && !meta.IsReranker {
+		hasMTP := meta.HasMTP || meta.NextnPredictLayers > 0
+		nextn := meta.NextnPredictLayers
+		if !hasMTP || nextn == 0 {
+			if found, n := gguf.DetectMTPFiles(modelShardPaths(mdl), liveMD); found {
+				hasMTP = true
+				if n > nextn {
+					nextn = n
+				}
+			}
+		}
+		est.HasMTP = hasMTP
+		est.NextnPredictLayers = nextn
+	}
 	return est, engram
 }

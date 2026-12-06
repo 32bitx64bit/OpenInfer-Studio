@@ -60,6 +60,8 @@ var knownFlags = map[string]string{
 	"--spec-draft-n-max":      "draft-max",
 	"--draft-min":             "draft-min",
 	"--spec-draft-n-min":      "draft-min",
+	"--draft-p-min":           "draft-p-min",
+	"--spec-draft-p-min":      "draft-p-min",
 	"--spec-type":             "spec-type",
 	"--sleep-idle-seconds":    "sleep-idle-seconds",
 	"--embedding":             "embedding",

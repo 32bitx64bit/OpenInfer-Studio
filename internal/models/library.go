@@ -517,11 +517,19 @@ func (l *Library) Scan() (int, error) {
 		// community draft names that still use a normal architecture string.
 		md.ApplySpeculativeFlags(primary)
 		md.ApplyEmbeddingFlags(primary)
-		// Collect shard paths so Engram/PLE detection can inspect non-primary
-		// shards of split GGUFs (such as Qwen 4).
+		// Inspect shard tensor tables once for both Engram/PLE and built-in MTP
+		// heads (which may live in non-primary shards of split GGUFs like Qwen 4).
 		shardPaths := make([]string, len(files))
 		for i, f := range files {
 			shardPaths[i] = f.path
+		}
+		if !md.SpeculativeDraft && !md.IsEmbedding {
+			if hasMTP, nLayers := gguf.DetectMTPFiles(shardPaths, md); hasMTP {
+				md.HasMTP = true
+				if nLayers > md.NextnPredictLayers {
+					md.NextnPredictLayers = nLayers
+				}
+			}
 		}
 		// Tensor-name evidence for KV-less SD-GGUF conversions
 		// (e.g. Qwen-Image): diffusion transformer signatures cannot be

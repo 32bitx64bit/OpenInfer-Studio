@@ -249,9 +249,11 @@ func TestBuildArgsEngramModesAndCapabilityGating(t *testing.T) {
 
 func TestEstimateModelSplitsEngramFromWeights(t *testing.T) {
 	meta, _ := json.Marshal(map[string]any{
-		"block_count":   40,
-		"head_count_kv": 4,
-		"head_dim":      128,
+		"block_count":          40,
+		"head_count_kv":        4,
+		"head_dim":             128,
+		"has_mtp":              true,
+		"nextn_predict_layers": 1,
 		"engram": gguf.EngramInfo{
 			HasEngram:  true,
 			TensorName: "per_layer_token_embd.weight",
@@ -270,6 +272,9 @@ func TestEstimateModelSplitsEngramFromWeights(t *testing.T) {
 	est, info := EstimateModel(mdl, s, 24<<30, 32<<30)
 	if info == nil || !info.HasEngram {
 		t.Fatalf("expected engram info from model metadata")
+	}
+	if !est.HasMTP || est.NextnPredictLayers != 1 {
+		t.Errorf("expected EstimateModel to report has_mtp=true nextn=1, got (%v, %d)", est.HasMTP, est.NextnPredictLayers)
 	}
 	if est.WeightsBytes != 20<<30 || est.EngramBytes != 14<<30 {
 		t.Errorf("weights/engram = %d/%d, want 20GiB/14GiB", est.WeightsBytes, est.EngramBytes)

@@ -26,33 +26,35 @@ import (
 
 // Estimate breaks down projected memory use for one configuration.
 type Estimate struct {
-	WeightsBytes      int64   `json:"weights_bytes"`
-	DraftWeightsBytes int64   `json:"draft_weights_bytes"`
-	ProjectorBytes    int64   `json:"projector_bytes"`
-	KVCacheBytes      int64   `json:"kv_cache_bytes"`
-	RecurrentBytes    int64   `json:"recurrent_bytes"` // hybrid SSM / linear-attn state
-	ComputeBytes      int64   `json:"compute_bytes"`
-	MediaBytes        int64   `json:"media_bytes"` // multimodal encoder activations
-	OverheadBytes     int64   `json:"overhead_bytes"`
-	TotalBytes        int64   `json:"total_bytes"`
-	GPUBytes          int64   `json:"gpu_bytes"`
-	CPUBytes          int64   `json:"cpu_bytes"`
-	GPUBudgetBytes    uint64  `json:"gpu_budget_bytes"` // discrete VRAM (0 on unified / CPU-only)
-	CPUBudgetBytes    uint64  `json:"cpu_budget_bytes"` // system RAM budget
-	BudgetBytes       uint64  `json:"budget_bytes"`     // primary budget for back-compat UI
-	BudgetKind        string  `json:"budget_kind"`      // "VRAM", "unified RAM", "RAM", "VRAM+RAM"
-	FitsGPU           bool    `json:"fits_gpu"`
-	FitsCPU           bool    `json:"fits_cpu"`
-	Fits              bool    `json:"fits"`
-	OffloadFraction   float64 `json:"offload_fraction"`              // 0..1 of layers on GPU
-	PhysicalLayers    uint32  `json:"physical_layers,omitempty"`     // model block_count
-	EffectiveKVLayers uint32  `json:"effective_kv_layers,omitempty"` // total KV layer slots (expanded for looped models)
-	LoopKVBytes       int64   `json:"loop_kv_bytes,omitempty"`       // extra KV bytes from recurrent loop passes
-	EngramBytes       int64   `json:"engram_bytes,omitempty"`        // Engram / PLE lookup table size
-	EngramOffload     string  `json:"engram_offload,omitempty"`      // resolved placement: ram|ssd|gpu
-	EngramRecommended string  `json:"engram_recommended,omitempty"`  // auto recommendation: ram|ssd
-	EngramReason      string  `json:"engram_reason,omitempty"`       // human explanation of resolved placement
-	Note              string  `json:"note"`
+	WeightsBytes       int64   `json:"weights_bytes"`
+	DraftWeightsBytes  int64   `json:"draft_weights_bytes"`
+	ProjectorBytes     int64   `json:"projector_bytes"`
+	KVCacheBytes       int64   `json:"kv_cache_bytes"`
+	RecurrentBytes     int64   `json:"recurrent_bytes"` // hybrid SSM / linear-attn state
+	ComputeBytes       int64   `json:"compute_bytes"`
+	MediaBytes         int64   `json:"media_bytes"` // multimodal encoder activations
+	OverheadBytes      int64   `json:"overhead_bytes"`
+	TotalBytes         int64   `json:"total_bytes"`
+	GPUBytes           int64   `json:"gpu_bytes"`
+	CPUBytes           int64   `json:"cpu_bytes"`
+	GPUBudgetBytes     uint64  `json:"gpu_budget_bytes"` // discrete VRAM (0 on unified / CPU-only)
+	CPUBudgetBytes     uint64  `json:"cpu_budget_bytes"` // system RAM budget
+	BudgetBytes        uint64  `json:"budget_bytes"`     // primary budget for back-compat UI
+	BudgetKind         string  `json:"budget_kind"`      // "VRAM", "unified RAM", "RAM", "VRAM+RAM"
+	FitsGPU            bool    `json:"fits_gpu"`
+	FitsCPU            bool    `json:"fits_cpu"`
+	Fits               bool    `json:"fits"`
+	OffloadFraction    float64 `json:"offload_fraction"`               // 0..1 of layers on GPU
+	PhysicalLayers     uint32  `json:"physical_layers,omitempty"`      // model block_count
+	EffectiveKVLayers  uint32  `json:"effective_kv_layers,omitempty"`  // total KV layer slots (expanded for looped models)
+	LoopKVBytes        int64   `json:"loop_kv_bytes,omitempty"`        // extra KV bytes from recurrent loop passes
+	EngramBytes        int64   `json:"engram_bytes,omitempty"`         // Engram / PLE lookup table size
+	EngramOffload      string  `json:"engram_offload,omitempty"`       // resolved placement: ram|ssd|gpu
+	EngramRecommended  string  `json:"engram_recommended,omitempty"`   // auto recommendation: ram|ssd
+	EngramReason       string  `json:"engram_reason,omitempty"`        // human explanation of resolved placement
+	HasMTP             bool    `json:"has_mtp,omitempty"`              // fused/built-in Multi-Token Prediction heads present
+	NextnPredictLayers uint32  `json:"nextn_predict_layers,omitempty"` // built-in NextN/MTP head count
+	Note               string  `json:"note"`
 }
 
 // EstimateInput collects everything EstimateMemory needs.

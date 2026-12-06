@@ -46,7 +46,9 @@ func TestComputeUISummaryLoopedChat(t *testing.T) {
 
 func TestComputeUISummaryEngramQwen4(t *testing.T) {
 	meta, _ := json.Marshal(map[string]any{
-		"block_count": 40,
+		"block_count":          40,
+		"has_mtp":              true,
+		"nextn_predict_layers": 2,
 		"engram": gguf.EngramInfo{
 			HasEngram:  true,
 			TensorName: "per_layer_token_embd.weight",
@@ -68,13 +70,19 @@ func TestComputeUISummaryEngramQwen4(t *testing.T) {
 	if !s.HasEngram || s.Engram == nil || s.Engram.Bytes != 14<<30 {
 		t.Fatalf("expected engram summary, got %#v", s)
 	}
-	foundEngram := false
+	if !s.HasMTP || s.NextnPredictLayers != 2 {
+		t.Fatalf("expected built-in MTP summary (has_mtp=true, nextn=2), got %#v", s)
+	}
+	foundEngram, foundMTP := false, false
 	for _, b := range s.Badges {
 		if b == "Engram" {
 			foundEngram = true
 		}
+		if b == "MTP" {
+			foundMTP = true
+		}
 	}
-	if !foundEngram {
-		t.Errorf("expected Engram badge in %v", s.Badges)
+	if !foundEngram || !foundMTP {
+		t.Errorf("expected Engram and MTP badges in %v", s.Badges)
 	}
 }

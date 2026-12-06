@@ -14,45 +14,47 @@ type UISummary struct {
 	// Kind is one of:
 	//   "chat" | "block_diffusion" | "diffusion_image" | "diffusion_video" |
 	//   "embedding" | "reranker" | "speculative_draft"
-	Kind            string           `json:"kind"`
-	Family          string           `json:"family,omitempty"`
-	CanChat         bool             `json:"can_chat"`
-	CanQuantize     bool             `json:"can_quantize"`
-	IsImageGen      bool             `json:"is_image_gen"`
-	IsLooped        bool             `json:"is_looped"`
-	NeedsJinja      bool             `json:"needs_jinja"`
-	HasVision       bool             `json:"has_vision"`
-	HasAudio        bool             `json:"has_audio"`
-	HasMTP          bool             `json:"has_mtp"`
-	CanPreserve     bool             `json:"can_preserve_reasoning"`
-	SpecType        string           `json:"spec_type,omitempty"`
-	Loop            *gguf.LoopInfo   `json:"loop,omitempty"`
-	HasEngram       bool             `json:"has_engram"`
-	Engram          *gguf.EngramInfo `json:"engram,omitempty"`
-	MinRuntimeBuild int              `json:"min_runtime_build,omitempty"`
-	Badges          []string         `json:"badges"`
+	Kind               string           `json:"kind"`
+	Family             string           `json:"family,omitempty"`
+	CanChat            bool             `json:"can_chat"`
+	CanQuantize        bool             `json:"can_quantize"`
+	IsImageGen         bool             `json:"is_image_gen"`
+	IsLooped           bool             `json:"is_looped"`
+	NeedsJinja         bool             `json:"needs_jinja"`
+	HasVision          bool             `json:"has_vision"`
+	HasAudio           bool             `json:"has_audio"`
+	HasMTP             bool             `json:"has_mtp"`
+	NextnPredictLayers uint32           `json:"nextn_predict_layers,omitempty"`
+	CanPreserve        bool             `json:"can_preserve_reasoning"`
+	SpecType           string           `json:"spec_type,omitempty"`
+	Loop               *gguf.LoopInfo   `json:"loop,omitempty"`
+	HasEngram          bool             `json:"has_engram"`
+	Engram             *gguf.EngramInfo `json:"engram,omitempty"`
+	MinRuntimeBuild    int              `json:"min_runtime_build,omitempty"`
+	Badges             []string         `json:"badges"`
 }
 
 // ComputeUISummary builds a deterministic UI classification from a Model and
 // its parsed GGUF/diffusion metadata.
 func ComputeUISummary(m Model) *UISummary {
 	var meta struct {
-		Modality         string           `json:"modality"`
-		DiffusionKind    string           `json:"diffusion_kind"`
-		SDFamily         string           `json:"sd_family"`
-		IsDiffusion      bool             `json:"is_diffusion"`
-		IsEmbedding      bool             `json:"is_embedding"`
-		IsReranker       bool             `json:"is_reranker"`
-		SpeculativeDraft bool             `json:"speculative_draft"`
-		SpecType         string           `json:"spec_type"`
-		HasMTP           bool             `json:"has_mtp"`
-		Multimodal       bool             `json:"multimodal"`
-		HasVision        bool             `json:"has_vision"`
-		HasAudio         bool             `json:"has_audio"`
-		BlockCount       uint32           `json:"block_count"`
-		Reasoning        gguf.Reasoning   `json:"reasoning"`
-		Loop             *gguf.LoopInfo   `json:"loop"`
-		Engram           *gguf.EngramInfo `json:"engram"`
+		Modality           string           `json:"modality"`
+		DiffusionKind      string           `json:"diffusion_kind"`
+		SDFamily           string           `json:"sd_family"`
+		IsDiffusion        bool             `json:"is_diffusion"`
+		IsEmbedding        bool             `json:"is_embedding"`
+		IsReranker         bool             `json:"is_reranker"`
+		SpeculativeDraft   bool             `json:"speculative_draft"`
+		SpecType           string           `json:"spec_type"`
+		HasMTP             bool             `json:"has_mtp"`
+		NextnPredictLayers uint32           `json:"nextn_predict_layers"`
+		Multimodal         bool             `json:"multimodal"`
+		HasVision          bool             `json:"has_vision"`
+		HasAudio           bool             `json:"has_audio"`
+		BlockCount         uint32           `json:"block_count"`
+		Reasoning          gguf.Reasoning   `json:"reasoning"`
+		Loop               *gguf.LoopInfo   `json:"loop"`
+		Engram             *gguf.EngramInfo `json:"engram"`
 	}
 	if len(m.Metadata) > 0 {
 		_ = json.Unmarshal(m.Metadata, &meta)
@@ -125,7 +127,8 @@ func ComputeUISummary(m Model) *UISummary {
 	out.CanQuantize = strings.HasSuffix(strings.ToLower(m.PrimaryPath), ".gguf")
 	out.HasVision = meta.HasVision || (m.ProjectorPath != "" && !meta.HasAudio)
 	out.HasAudio = meta.HasAudio
-	out.HasMTP = meta.HasMTP
+	out.HasMTP = meta.HasMTP || meta.NextnPredictLayers > 0
+	out.NextnPredictLayers = meta.NextnPredictLayers
 	out.CanPreserve = meta.Reasoning.CanPreserve
 
 	// Looped transformer detection (prefer stored LoopInfo, else arch fallback).

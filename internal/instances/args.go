@@ -59,10 +59,11 @@ type LoadSettings struct {
 	NoMmprojOffload    bool    `json:"no_mmproj_offload"`
 	LoraPath           string  `json:"lora_path"`
 	LoraScale          float64 `json:"lora_scale"`
-	DraftModel         string  `json:"draft_model"` // path to draft GGUF
-	DraftMax           int     `json:"draft_max"`   // max draft tokens (0 = runtime default)
-	DraftMin           int     `json:"draft_min"`   // min draft tokens (0 = runtime default)
-	SpecType           string  `json:"spec_type"`   // e.g. draft-simple; empty = auto when draft set
+	DraftModel         string  `json:"draft_model"`           // path to draft GGUF
+	DraftMax           int     `json:"draft_max"`             // max draft tokens (0 = runtime default)
+	DraftMin           int     `json:"draft_min"`             // min draft tokens (0 = runtime default)
+	DraftPMin          float64 `json:"draft_p_min,omitempty"` // min speculative probability cutoff (0 = runtime default)
+	SpecType           string  `json:"spec_type"`             // e.g. draft-simple, draft-mtp; empty = auto when draft set
 	// Embedding enables --embedding (dedicated embedder / reranker use case).
 	// Nil = unset (defaults applied for detected embedders); false disables.
 	Embedding *bool `json:"embedding"`
@@ -550,13 +551,25 @@ func BuildArgsWithContext(s LoadSettings, modelPath, projectorPath string,
 	} else if specType != "" {
 		// Fused-trunk MTP / ngram modes: --spec-type without a draft GGUF.
 		add("--spec-type", specType)
-		res = append(res, Resolution{"Speculative type", "explicit", specType})
+		if specType == string(gguf.SpecMTP) {
+			res = append(res, Resolution{"Built-in MTP", "explicit", "on (--spec-type draft-mtp)"})
+		} else {
+			res = append(res, Resolution{"Speculative type", "explicit", specType})
+		}
+		if s.Parallel > 1 {
+			warn = append(warn, "parallel slots > 1 often disable or weaken speculative decoding; use 1 for MTP/EAGLE")
+		}
 	}
 	if s.DraftMax > 0 {
 		addFirst([]string{strconv.Itoa(s.DraftMax)}, "--draft-max", "--spec-draft-n-max")
 	}
 	if s.DraftMin > 0 {
 		addFirst([]string{strconv.Itoa(s.DraftMin)}, "--draft-min", "--spec-draft-n-min")
+	}
+	if s.DraftPMin > 0 {
+		pStr := strconv.FormatFloat(s.DraftPMin, 'f', -1, 64)
+		addFirst([]string{pStr}, "--spec-draft-p-min", "--draft-p-min")
+		res = append(res, Resolution{"Speculative min confidence", "default", pStr})
 	}
 	if s.Embedding != nil && *s.Embedding {
 		added := false

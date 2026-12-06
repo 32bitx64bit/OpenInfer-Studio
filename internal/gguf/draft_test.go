@@ -1,6 +1,9 @@
 package gguf
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestNextnPredictLayersJSONFloat(t *testing.T) {
 	// Metadata Raw re-hydrated from JSON uses float64 for numbers.
@@ -225,5 +228,62 @@ func TestClearMultimodalOnEagle3(t *testing.T) {
 	}
 	if md.HasVision || md.HasAudio || md.Multimodal || md.Projector {
 		t.Fatalf("draft must not keep multimodal flags: %+v", md)
+	}
+}
+
+func TestNextnPredictLayersAltKeys(t *testing.T) {
+	if got := NextnPredictLayers("qwen4_moe", map[string]any{"qwen4_moe.num_nextn_predict_layers": uint32(2)}); got != 2 {
+		t.Fatalf("num_nextn_predict_layers: got %d, want 2", got)
+	}
+	if got := NextnPredictLayers("qwen4", map[string]any{"qwen4.mtp_layers": uint32(3)}); got != 3 {
+		t.Fatalf("mtp_layers: got %d, want 3", got)
+	}
+}
+
+func TestDetectMTPTensors(t *testing.T) {
+	has, n := DetectMTPTensors([]Tensor{
+		{Name: "token_embd.weight"},
+		{Name: "blk.0.attn_q.weight"},
+		{Name: "nextn.pre_projection.weight"},
+		{Name: "blk.0.nextn.eh_proj.weight"},
+		{Name: "blk.1.nextn.eh_proj.weight"},
+	})
+	if !has || n != 2 {
+		t.Fatalf("expected hasMTP=true layers=2, got (%v, %d)", has, n)
+	}
+
+	has2, n2 := DetectMTPTensors([]Tensor{
+		{Name: "token_embd.weight"},
+		{Name: "blk.0.attn_q.weight"},
+	})
+	if has2 || n2 != 0 {
+		t.Fatalf("plain model must not report MTP: (%v, %d)", has2, n2)
+	}
+}
+
+func TestDetectMTPFilesAcrossSplitShards(t *testing.T) {
+	dir := t.TempDir()
+	shard1 := filepath.Join(dir, "Qwen4-35B-00001-of-00002.gguf")
+	shard2 := filepath.Join(dir, "Qwen4-35B-00002-of-00002.gguf")
+
+	// Shard 1 omits nextn_predict_layers KV; shard 2 holds the embedded NextN head tensors.
+	writeSynthGGUF(t, shard1, map[string]any{
+		"general.architecture":  "qwen4_moe",
+		"qwen4_moe.block_count": uint32(40),
+	}, []synthTensor{
+		{name: "blk.0.attn_q.weight", dims: []uint64{128, 128}, typeID: 1},
+	})
+	writeSynthGGUF(t, shard2, map[string]any{}, []synthTensor{
+		{name: "nextn.pre_projection.weight", dims: []uint64{128, 128}, typeID: 1},
+		{name: "blk.0.nextn.eh_proj.weight", dims: []uint64{128, 128}, typeID: 1},
+	})
+
+	md, err := ParseFile(shard1)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	has, layers := DetectMTPFiles([]string{shard1, shard2}, md)
+	if !has || layers != 1 {
+		t.Fatalf("expected cross-shard MTP detection (true, 1), got (%v, %d)", has, layers)
 	}
 }

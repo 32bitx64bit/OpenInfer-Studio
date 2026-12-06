@@ -38,6 +38,9 @@ Drawer {
     property var estimate: null
     property string loadError: ""
     property string currentTab: "overview" // overview | loop | perf | expert
+    property bool presetsLoaded: false
+    property bool presetApplied: false
+    property bool mtpUserTouched: false
 
     // LLM LoadSettings state
     property var settings: defaultLLMSettings()
@@ -64,7 +67,17 @@ Drawer {
         var k = root.store.modelKind(root.model)
         return k === "embedding" || k === "reranker"
     }
-    readonly property bool hasMTP: !!(root.model && root.model.ui_summary && root.model.ui_summary.has_mtp)
+    readonly property bool hasMTP: {
+        if (root.isEmbedding || root.isImageGen) return false
+        if (root.model && root.store && root.store.hasMTPModel(root.model)) return true
+        return !!(root.estimate && root.estimate.has_mtp)
+    }
+    readonly property int nextnLayers: {
+        var n = (root.model && root.store) ? root.store.nextnLayers(root.model) : 0
+        if (n > 0) return n
+        return root.estimate ? Number(root.estimate.nextn_predict_layers || 0) : 0
+    }
+    readonly property bool builtinMTPActive: root.settings.spec_type === "draft-mtp" && !(root.settings.draft_model && root.settings.draft_model !== "")
     readonly property bool canPreserve: !!(root.model && root.model.ui_summary && root.model.ui_summary.can_preserve_reasoning)
     readonly property bool speculativeEnabled: !!(root.settings.draft_model && root.settings.draft_model !== "")
         || !!(root.settings.spec_type && root.settings.spec_type !== "")
@@ -99,6 +112,15 @@ Drawer {
         if (rt.supports_engram_offload) return true
         return !!(rt.capabilities && (rt.capabilities.indexOf("lazy-mode") >= 0 || rt.capabilities.indexOf("ngram-load-mode") >= 0))
     }
+    readonly property bool runtimeSupportsSpecType: {
+        var rt = root.selectedRuntimeObj
+        if (!rt) return true // allow before runtimes load; backend gates strictly
+        return !!(rt.capabilities && rt.capabilities.indexOf("spec-type") >= 0)
+    }
+    readonly property bool runtimeSupportsDraftPMin: {
+        var rt = root.selectedRuntimeObj
+        return !!(rt && rt.capabilities && rt.capabilities.indexOf("draft-p-min") >= 0)
+    }
 
     function defaultLLMSettings() {
         return {
@@ -117,7 +139,7 @@ Drawer {
             "sleep_idle_seconds": 0, "alias": "", "raw_args": "",
             "jinja": false, "no_mmproj": false, "no_mmproj_offload": false,
             "reasoning_preserve": null,
-            "draft_model": "", "draft_max": 0, "draft_min": 0, "spec_type": "",
+            "draft_model": "", "draft_max": 0, "draft_min": 0, "draft_p_min": 0, "spec_type": "",
             "embedding": null, "pooling": "",
             "loop_count": 0, "early_exit_threshold": 0,
             "runtime_id": "", "save_on_success": true
@@ -151,6 +173,9 @@ Drawer {
         root.preview = null
         root.estimate = null
         root.presets = []
+        root.presetsLoaded = false
+        root.presetApplied = false
+        root.mtpUserTouched = false
         root.currentTab = "overview"
 
         if (root.store && root.store.isImageGenModel(m)) {
@@ -194,6 +219,13 @@ Drawer {
             s.pooling = m.ui_summary.kind === "reranker" ? "rank" : ""
         }
         root.settings = s
+        if (!root.isEmbedding && root.store && root.store.hasMTPModel(m) && root.runtimeSupportsSpecType) {
+            // Enable built-in fused MTP by default; saved presets override below.
+            var mtpInit = Object.assign({}, root.settings)
+            mtpInit.spec_type = "draft-mtp"
+            mtpInit.draft_max = 2
+            root.settings = mtpInit
+        }
 
         root.api.get("/api/v1/models/" + m.id + "/draft-candidates", function(st, data) {
             if (st === 200 && root.modelId === m.id) {
@@ -203,17 +235,50 @@ Drawer {
         })
         root.api.get("/api/v1/models/" + m.id + "/presets", function(st, data) {
             if (st !== 200 || root.modelId !== m.id) return
+            root.presetsLoaded = true
             root.presets = (data && data.presets) || []
             for (var i = 0; i < root.presets.length; i++) {
                 if (root.presets[i].name === "Last known good" || root.presets[i].is_default) {
+                    root.presetApplied = true
                     root.applyPreset(root.presets[i])
                     break
                 }
             }
+            root.maybeAutoEnableMTP()
             root.scheduleRefresh()
         })
         open()
         root.scheduleRefresh()
+    }
+
+    function maybeAutoEnableMTP() {
+        if (!root.presetsLoaded || root.presetApplied || root.mtpUserTouched) return
+        if (!root.hasMTP || root.isEmbedding || !root.runtimeSupportsSpecType) return
+        if (root.settings.spec_type || root.settings.draft_model) return
+        var next = Object.assign({}, root.settings)
+        next.spec_type = "draft-mtp"
+        next.draft_max = 2
+        root.settings = next
+        scheduleRefresh()
+    }
+
+    function setBuiltinMTP(enabled) {
+        root.mtpUserTouched = true
+        var next = Object.assign({}, root.settings)
+        if (enabled) {
+            next.draft_model = ""
+            next.spec_type = "draft-mtp"
+            if (!(next.draft_max > 0)) next.draft_max = 2
+        } else {
+            if (next.spec_type === "draft-mtp" && !next.draft_model) {
+                next.spec_type = ""
+                next.draft_max = 0
+                next.draft_min = 0
+                next.draft_p_min = 0
+            }
+        }
+        root.settings = next
+        scheduleRefresh()
     }
 
     function setSetting(key, value) {
@@ -302,7 +367,10 @@ Drawer {
             if (st === 200 && root.modelId === mid) root.preview = data
         })
         root.api.post("/api/v1/models/" + mid + "/estimate", root.settings, function(st, data) {
-            if (st === 200 && root.modelId === mid) root.estimate = data
+            if (st === 200 && root.modelId === mid) {
+                root.estimate = data
+                root.maybeAutoEnableMTP()
+            }
         })
     }
 
@@ -468,6 +536,11 @@ Drawer {
                         Tag {
                             visible: root.hasEngram
                             text: "Engram"
+                            tone: AppTheme.info
+                        }
+                        Tag {
+                            visible: root.hasMTP
+                            text: root.nextnLayers > 1 ? ("MTP · " + root.nextnLayers + "L") : "MTP"
                             tone: AppTheme.info
                         }
                     }
@@ -1012,6 +1085,137 @@ Drawer {
                             }
                         }
                     }
+
+                    // Built-in Multi-Token Prediction (MTP / NextN heads embedded in the model GGUF)
+                    Card {
+                        visible: root.hasMTP && !root.isEmbedding
+                        Layout.fillWidth: true
+                        implicitHeight: mtpCardCol.implicitHeight + 22
+                        ColumnLayout {
+                            id: mtpCardCol
+                            anchors.fill: parent
+                            anchors.margins: 11
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label {
+                                    text: "Built-in MTP (Multi-Token Prediction)"
+                                    color: AppTheme.text
+                                    font.weight: Font.DemiBold
+                                }
+                                Tag {
+                                    text: root.nextnLayers > 0
+                                        ? (root.nextnLayers + (root.nextnLayers === 1 ? " NextN head" : " NextN heads"))
+                                        : "Fused"
+                                    tone: root.builtinMTPActive ? AppTheme.success : AppTheme.info
+                                }
+                                Item { Layout.fillWidth: true }
+                                AppSwitch {
+                                    enabled: root.runtimeSupportsSpecType
+                                    checked: root.builtinMTPActive
+                                    onToggled: root.setBuiltinMTP(checked)
+                                }
+                            }
+
+                            Label {
+                                visible: root.runtimeSupportsSpecType
+                                Layout.fillWidth: true
+                                color: AppTheme.textDim
+                                font.pixelSize: AppTheme.fontSmall
+                                wrapMode: Text.WordWrap
+                                text: {
+                                    if (root.builtinMTPActive)
+                                        return "Uses this model's embedded NextN heads (--spec-type draft-mtp) to draft ahead without a separate draft GGUF. Automatically pins 1 parallel slot when unset."
+                                    if (root.settings.draft_model && root.settings.draft_model !== "")
+                                        return "An external draft sidecar is active in Perf & Spec. Toggle on to switch back to built-in MTP."
+                                    return "Off — running standard single-token decode. Toggle on to accelerate generation with the model's built-in MTP heads."
+                                }
+                            }
+
+                            // Inline draft depth & confidence controls when built-in MTP is active
+                            ColumnLayout {
+                                visible: root.builtinMTPActive && root.runtimeSupportsSpecType
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Label {
+                                        text: "Draft tokens (--spec-draft-n-max)"
+                                        color: AppTheme.textDim
+                                        font.pixelSize: AppTheme.fontSmall
+                                        Layout.fillWidth: true
+                                    }
+                                    Flow {
+                                        spacing: 4
+                                        Repeater {
+                                            model: [2, 3, 4, 8]
+                                            delegate: FilterChip {
+                                                required property var modelData
+                                                text: String(modelData) + (modelData === 2 ? " ★" : "")
+                                                active: (root.settings.draft_max || 0) === modelData
+                                                onClicked: root.setSetting("draft_max", modelData)
+                                            }
+                                        }
+                                    }
+                                    AppSpinBox {
+                                        from: 1; to: 16; editable: true
+                                        value: root.settings.draft_max > 0 ? root.settings.draft_max : 2
+                                        onValueModified: root.setSetting("draft_max", value)
+                                    }
+                                }
+
+                                SliderSpin {
+                                    visible: root.runtimeSupportsDraftPMin
+                                    Layout.fillWidth: true
+                                    label: "Min confidence cutoff (--spec-draft-p-min, 0 = off)"
+                                    hint: "Stops drafting early when candidate probability drops below this threshold (e.g. 0.80 with 4–8 draft tokens on code)."
+                                    from: 0; to: 0.95; stepSize: 0.05; decimals: 2
+                                    value: root.settings.draft_p_min || 0
+                                    onEdited: function(v) { root.setSetting("draft_p_min", v) }
+                                }
+
+                                Label {
+                                    visible: (root.settings.parallel || 0) > 1
+                                    Layout.fillWidth: true
+                                    text: "⚠ Parallel slots is set to " + root.settings.parallel + " — llama-server often disables MTP when --parallel > 1. Set Parallel slots to 0 (auto) or 1 in Perf & Spec."
+                                    color: AppTheme.warning
+                                    font.pixelSize: AppTheme.fontSmall
+                                    wrapMode: Text.WordWrap
+                                }
+                            }
+
+                            Rectangle {
+                                visible: !root.runtimeSupportsSpecType
+                                Layout.fillWidth: true
+                                implicitHeight: mtpWarnRow.implicitHeight + 14
+                                radius: AppTheme.radiusSmall
+                                color: Qt.alpha(AppTheme.warning, 0.12)
+                                border.color: Qt.alpha(AppTheme.warning, 0.4)
+                                RowLayout {
+                                    id: mtpWarnRow
+                                    anchors.fill: parent
+                                    anchors.margins: 7
+                                    spacing: 8
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: "Selected llama.cpp runtime does not advertise --spec-type; upgrade runtime to enable built-in MTP."
+                                        color: AppTheme.warning
+                                        font.pixelSize: AppTheme.fontSmall
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    AppButton {
+                                        text: "Runtimes…"
+                                        flat: true
+                                        onClicked: { root.close(); root.openRuntimes() }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // ========== TAB 2: LOOP & ARCHITECTURE ==========
@@ -1186,31 +1390,56 @@ Drawer {
                             RowLayout {
                                 visible: root.hasMTP
                                 Layout.fillWidth: true
-                                Label { text: "Built-in Multi-Token Prediction (draft-mtp)"; color: AppTheme.text; Layout.fillWidth: true }
+                                spacing: 8
+                                Label {
+                                    text: "Built-in Multi-Token Prediction (draft-mtp)"
+                                    color: AppTheme.text
+                                    Layout.fillWidth: true
+                                }
+                                Tag {
+                                    visible: root.nextnLayers > 0
+                                    text: root.nextnLayers + (root.nextnLayers === 1 ? " head" : " heads")
+                                    tone: root.builtinMTPActive ? AppTheme.success : AppTheme.info
+                                }
                                 AppSwitch {
-                                    checked: root.settings.spec_type === "draft-mtp" && !(root.settings.draft_model && root.settings.draft_model !== "")
-                                    onToggled: root.setSetting("spec_type", checked ? "draft-mtp" : "")
+                                    enabled: root.runtimeSupportsSpecType
+                                    checked: root.builtinMTPActive
+                                    onToggled: root.setBuiltinMTP(checked)
                                 }
                             }
                             FormField {
                                 Layout.fillWidth: true
-                                label: "Draft sidecar model"; argName: "--model-draft"
+                                label: "External draft sidecar model"; argName: "--model-draft"
                                 AppComboBox {
                                     width: parent.width
                                     model: root.draftChoices()
                                     textRole: "alias"
                                     currentIndex: root.draftIndex()
                                     onActivated: function(i) {
+                                        root.mtpUserTouched = true
                                         var item = root.draftChoices()[i]
-                                        root.setSetting("draft_model", item.primary_path || "")
-                                        if (item.spec_type) root.setSetting("spec_type", item.spec_type)
+                                        var path = item.primary_path || ""
+                                        var next = Object.assign({}, root.settings)
+                                        next.draft_model = path
+                                        if (path === "") {
+                                            if (next.spec_type !== "draft-mtp" || !root.hasMTP)
+                                                next.spec_type = ""
+                                        } else if (item.spec_type) {
+                                            next.spec_type = item.spec_type
+                                        } else {
+                                            next.spec_type = "draft-simple"
+                                        }
+                                        root.settings = next
+                                        root.scheduleRefresh()
                                     }
                                 }
                             }
-                            RowLayout {
+                            GridLayout {
                                 visible: root.speculativeEnabled
                                 Layout.fillWidth: true
-                                spacing: 10
+                                columns: 3
+                                columnSpacing: 10
+                                rowSpacing: 8
                                 FormField {
                                     Layout.fillWidth: true
                                     label: "Spec type"; argName: "--spec-type"
@@ -1219,14 +1448,30 @@ Drawer {
                                         readonly property var types: ["draft-simple", "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dspark", "ngram-mod", "ngram-cache"]
                                         model: types
                                         currentIndex: Math.max(0, types.indexOf(root.settings.spec_type || "draft-simple"))
-                                        onActivated: function(i) { root.setSetting("spec_type", types[i]) }
+                                        onActivated: function(i) {
+                                            root.mtpUserTouched = true
+                                            root.setSetting("spec_type", types[i])
+                                        }
                                     }
                                 }
                                 FormField {
-                                    Layout.preferredWidth: 140
+                                    Layout.preferredWidth: 120
                                     label: "Draft max"; argName: "--spec-draft-n-max"
                                     AppSpinBox { from: 0; to: 64; editable: true; value: root.settings.draft_max || 0; onValueModified: root.setSetting("draft_max", value) }
                                 }
+                                FormField {
+                                    Layout.preferredWidth: 120
+                                    label: "Draft min"; argName: "--spec-draft-n-min"
+                                    AppSpinBox { from: 0; to: 64; editable: true; value: root.settings.draft_min || 0; onValueModified: root.setSetting("draft_min", value) }
+                                }
+                            }
+                            SliderSpin {
+                                visible: root.speculativeEnabled && root.runtimeSupportsDraftPMin
+                                Layout.fillWidth: true
+                                label: "Min confidence cutoff (--spec-draft-p-min, 0 = off)"
+                                from: 0; to: 0.95; stepSize: 0.05; decimals: 2
+                                value: root.settings.draft_p_min || 0
+                                onEdited: function(v) { root.setSetting("draft_p_min", v) }
                             }
                         }
                     }
