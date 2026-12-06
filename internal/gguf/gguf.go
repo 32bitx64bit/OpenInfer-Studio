@@ -71,6 +71,7 @@ type Metadata struct {
 	IsDiffusion           bool           `json:"is_diffusion"`            // block-diffusion LM (not autoregressive)
 	CanvasLength          uint32         `json:"canvas_length,omitempty"` // diffusion canvas size (tokens)
 	Loop                  *LoopInfo      `json:"loop,omitempty"`          // looped / recurrent-depth layer metadata
+	Engram                *EngramInfo    `json:"engram,omitempty"`        // Engram / per-layer embedding lookup table metadata
 	Raw                   map[string]any `json:"-"`                       // full kv for future use, not serialized to UI
 }
 
@@ -543,6 +544,9 @@ func (md *Metadata) extract() {
 
 	// Looped / recurrent-depth transformer detection (inkling2_loop, ouro, …).
 	md.Loop = DetectLoop(md.Architecture, md.BlockCount, md.Raw)
+
+	// Engram / Per-Layer Embedding detection (Qwen 4, Gemma 3n/4 PLE, …).
+	md.Engram = DetectEngramMetadata(md.Architecture, md.Raw)
 }
 
 // rawBoolTrue reports whether key exists in raw and is a true boolean (or a

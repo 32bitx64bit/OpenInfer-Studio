@@ -48,13 +48,19 @@ type Estimate struct {
 	PhysicalLayers    uint32  `json:"physical_layers,omitempty"`     // model block_count
 	EffectiveKVLayers uint32  `json:"effective_kv_layers,omitempty"` // total KV layer slots (expanded for looped models)
 	LoopKVBytes       int64   `json:"loop_kv_bytes,omitempty"`       // extra KV bytes from recurrent loop passes
+	EngramBytes       int64   `json:"engram_bytes,omitempty"`        // Engram / PLE lookup table size
+	EngramOffload     string  `json:"engram_offload,omitempty"`      // resolved placement: ram|ssd|gpu
+	EngramRecommended string  `json:"engram_recommended,omitempty"`  // auto recommendation: ram|ssd
+	EngramReason      string  `json:"engram_reason,omitempty"`       // human explanation of resolved placement
 	Note              string  `json:"note"`
 }
 
 // EstimateInput collects everything EstimateMemory needs.
 type EstimateInput struct {
 	Weights           int64
-	DraftWeights      int64 // speculative draft GGUF size
+	EngramBytes       int64  // Engram / PLE lookup table size (excluded from Weights)
+	EngramOffload     string // ""|auto|ram|ssd|gpu
+	DraftWeights      int64  // speculative draft GGUF size
 	Projector         int64
 	Layers            uint32
 	KVHeads           uint32
@@ -126,6 +132,7 @@ func EstimateMemory(in EstimateInput) Estimate {
 
 	est := Estimate{
 		WeightsBytes:      in.Weights,
+		EngramBytes:       in.EngramBytes,
 		DraftWeightsBytes: in.DraftWeights,
 	}
 	projector := in.Projector
@@ -279,6 +286,31 @@ func place(in EstimateInput, est *Estimate, projector int64, unified bool) {
 		return budget - budget/10
 	}
 
+	// Engram / Per-Layer Embedding table placement (Qwen 4, Gemma 3n/4 PLE, …).
+	// Default ("auto" / "") picks RAM offload when system RAM has enough
+	// headroom for the resident table alongside CPU/unified allocations, else
+	// SSD hot-loading via mmap.
+	if in.EngramBytes > 0 {
+		resolved, recommended, reason := ResolveEngramMode(
+			in.EngramOffload, in.EngramBytes, est.CPUBytes, est.GPUBytes,
+			est.CPUBudgetBytes, in.GPUOffload, unified,
+		)
+		est.EngramOffload = resolved
+		est.EngramRecommended = recommended
+		est.EngramReason = reason
+		switch resolved {
+		case "gpu":
+			est.GPUBytes += in.EngramBytes
+			est.TotalBytes += in.EngramBytes
+		case "ram":
+			est.CPUBytes += in.EngramBytes
+			est.TotalBytes += in.EngramBytes
+		case "ssd":
+			// Streamed lazily from SSD via mmap; not counted against resident RAM/VRAM.
+			appendEstNote(est, "Engram table hot-loaded from SSD via mmap")
+		}
+	}
+
 	if unified {
 		// Everything competes for system RAM.
 		used := uint64(est.GPUBytes + est.CPUBytes)
@@ -295,6 +327,66 @@ func place(in EstimateInput, est *Estimate, projector int64, unified bool) {
 	}
 	est.FitsCPU = uint64(est.CPUBytes) <= headroom(est.CPUBudgetBytes)
 	est.Fits = est.FitsGPU && est.FitsCPU
+}
+
+func appendEstNote(est *Estimate, msg string) {
+	if msg == "" {
+		return
+	}
+	if est.Note == "" {
+		est.Note = msg
+	} else if !strings.Contains(est.Note, msg) {
+		est.Note += "; " + msg
+	}
+}
+
+// ResolveEngramMode resolves an Engram offload preference ("", "auto", "ram",
+// "ssd", "gpu") against projected non-Engram memory and available system RAM.
+//
+// Default rule ("auto" / ""): prefer "ram" if system RAM (90% headroom) can
+// accommodate the resident table alongside existing CPU/unified allocations;
+// otherwise fall back to "ssd" (hot load via mmap).
+func ResolveEngramMode(requested string, engramBytes, baseCPU, baseGPU int64, ramBudget uint64, gpuOffload, unified bool) (resolved, recommended, reason string) {
+	avail := uint64(0)
+	if ramBudget > 0 {
+		avail = ramBudget - ramBudget/10
+	}
+	needRAM := uint64(maxInt64(0, baseCPU) + maxInt64(0, engramBytes))
+	if unified {
+		needRAM = uint64(maxInt64(0, baseGPU) + maxInt64(0, baseCPU) + maxInt64(0, engramBytes))
+	}
+	if ramBudget > 0 && needRAM <= avail {
+		recommended = "ram"
+		reason = "fits available system RAM"
+	} else if ramBudget == 0 {
+		recommended = "ssd"
+		reason = "available system RAM unknown"
+	} else {
+		recommended = "ssd"
+		reason = "insufficient free system RAM for resident Engram"
+	}
+
+	req := strings.ToLower(strings.TrimSpace(requested))
+	switch req {
+	case "ssd":
+		return "ssd", recommended, "explicit SSD hot load"
+	case "ram":
+		return "ram", recommended, "explicit RAM offload"
+	case "gpu":
+		if !gpuOffload {
+			return "ram", recommended, "GPU offload disabled; falling back to RAM"
+		}
+		return "gpu", recommended, "explicit full GPU offload"
+	default: // "" or "auto"
+		return recommended, recommended, reason
+	}
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // offloadFraction returns how much of the model layers land on the GPU.

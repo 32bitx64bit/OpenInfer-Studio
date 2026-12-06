@@ -55,6 +55,9 @@ Drawer {
     readonly property bool isImageGen: !!(root.model && root.store && root.store.isImageGenModel(root.model))
     readonly property var loopMeta: (root.model && root.store) ? root.store.loopInfo(root.model) : null
     readonly property bool isLooped: !!(loopMeta && loopMeta.is_looped)
+    readonly property var engramMeta: (root.model && root.store) ? root.store.engramInfo(root.model) : null
+    readonly property bool hasEngram: !!(engramMeta && engramMeta.has_engram)
+        || !!(root.estimate && (root.estimate.engram_bytes || 0) > 0)
     readonly property bool hasProjector: !!(root.model && root.model.projector_path && root.model.projector_path !== "")
     readonly property bool isEmbedding: {
         if (!root.model || !root.store) return false
@@ -90,10 +93,17 @@ Drawer {
         var rt = root.selectedRuntimeObj
         return !!(rt && rt.capabilities && rt.capabilities.indexOf("early-exit-threshold") >= 0)
     }
+    readonly property bool runtimeSupportsEngram: {
+        var rt = root.selectedRuntimeObj
+        if (!rt) return false
+        if (rt.supports_engram_offload) return true
+        return !!(rt.capabilities && (rt.capabilities.indexOf("lazy-mode") >= 0 || rt.capabilities.indexOf("ngram-load-mode") >= 0))
+    }
 
     function defaultLLMSettings() {
         return {
             "context_length": 4096, "gpu_offload": "all", "gpu_layers": 0,
+            "engram_offload": "auto",
             "threads": 0, "threads_batch": 0, "flash_attention": "auto",
             "parallel": 0, "batch_size": 0, "ubatch_size": 0,
             "cache_type_k": "", "cache_type_v": "",
@@ -257,6 +267,7 @@ Drawer {
         return [{ "id": "", "label": "Auto (pinned or preferred)" }].concat(llmRts.map(function(r) {
             var lbl = (r.build || r.id) + " · " + String(r.backend || "cpu").toUpperCase()
             if (r.supports_looped) lbl += " · Looped ✓"
+            if (r.supports_engram_offload) lbl += " · Engram ✓"
             if (r.preferred) lbl += " ★"
             return { "id": r.id, "label": lbl }
         }))
@@ -454,6 +465,11 @@ Drawer {
                             text: root.loopMeta ? ("Looped " + root.loopMeta.loop_count + "×") : "Looped"
                             tone: AppTheme.loop
                         }
+                        Tag {
+                            visible: root.hasEngram
+                            text: "Engram"
+                            tone: AppTheme.info
+                        }
                     }
                     Label {
                         text: root.model
@@ -579,6 +595,10 @@ Drawer {
                         text: {
                             if (!root.estimate) return ""
                             var parts = ["Weights " + AppTheme.bytes(root.estimate.weights_bytes)]
+                            if ((root.estimate.engram_bytes || 0) > 0) {
+                                var egLoc = String(root.estimate.engram_offload || "ram").toUpperCase()
+                                parts.push("Engram " + AppTheme.bytes(root.estimate.engram_bytes) + " (" + egLoc + ")")
+                            }
                             if (root.estimate.kv_cache_bytes > 0) {
                                 var kv = "KV " + AppTheme.bytes(root.estimate.kv_cache_bytes)
                                 if (root.estimate.effective_kv_layers > 0 && root.estimate.loop_kv_bytes > 0)
@@ -834,6 +854,106 @@ Drawer {
                                 value: root.settings.gpu_layers || 0
                                 onEdited: function(v) { root.setSetting("gpu_layers", v) }
                             }
+
+                            // Engram / PLE Table Offload (Qwen 4, Gemma 3n/4 PLE, …)
+                            Rectangle {
+                                visible: root.hasEngram
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 1
+                                Layout.topMargin: 2
+                                color: AppTheme.borderSubtle
+                            }
+                            ColumnLayout {
+                                visible: root.hasEngram && root.runtimeSupportsEngram
+                                Layout.fillWidth: true
+                                spacing: 6
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Label {
+                                        text: "Engram Offload"
+                                        color: AppTheme.text
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Tag {
+                                        visible: (root.engramMeta && root.engramMeta.bytes > 0) || (root.estimate && (root.estimate.engram_bytes || 0) > 0)
+                                        text: {
+                                            var b = (root.engramMeta && root.engramMeta.bytes > 0)
+                                                ? root.engramMeta.bytes
+                                                : (root.estimate ? (root.estimate.engram_bytes || 0) : 0)
+                                            var q = (root.engramMeta && root.engramMeta.quant) ? (" · " + root.engramMeta.quant) : ""
+                                            return AppTheme.bytes(b) + q
+                                        }
+                                        tone: AppTheme.info
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    SegmentedControl {
+                                        items: [
+                                            { "id": "auto", "label": "Auto" },
+                                            { "id": "ram",  "label": "RAM" },
+                                            { "id": "ssd",  "label": "SSD" },
+                                            { "id": "gpu",  "label": "GPU" }
+                                        ]
+                                        currentId: {
+                                            var v = root.settings.engram_offload || "auto"
+                                            return (v === "ram" || v === "ssd" || v === "gpu") ? v : "auto"
+                                        }
+                                        onSelected: function(id) { root.setSetting("engram_offload", id) }
+                                    }
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    font.pixelSize: AppTheme.fontSmall
+                                    wrapMode: Text.WordWrap
+                                    color: (root.settings.engram_offload === "gpu" && root.settings.gpu_offload === "none")
+                                        ? AppTheme.warning : AppTheme.textDim
+                                    text: {
+                                        var mode = root.settings.engram_offload || "auto"
+                                        var rec = root.estimate ? (root.estimate.engram_recommended || root.estimate.engram_offload || "") : ""
+                                        var rsn = root.estimate ? (root.estimate.engram_reason || "") : ""
+                                        if (mode === "ssd")
+                                            return "SSD (hot load) — streams Engram rows on demand via mmap with minimal RAM/VRAM."
+                                        if (mode === "ram")
+                                            return "RAM offload — faster lookups; keeps the Engram table resident in system RAM."
+                                        if (mode === "gpu") {
+                                            if (root.settings.gpu_offload === "none")
+                                                return "⚠ Full GPU offload requires GPU layer offload; falls back to RAM while CPU-only is selected."
+                                            return "Full on GPU — keeps the entire Engram table in VRAM for peak speed."
+                                        }
+                                        if (rec === "ram")
+                                            return "Default: RAM offload (faster; " + (rsn || "fits available system RAM") + ")."
+                                        if (rec === "ssd")
+                                            return "Default: SSD hot load (" + (rsn || "system RAM cannot fit resident table") + ")."
+                                        return "Default: RAM offload when system RAM can accommodate it, otherwise SSD hot load."
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                visible: root.hasEngram && !root.runtimeSupportsEngram
+                                Layout.fillWidth: true
+                                implicitHeight: engramWarnRow.implicitHeight + 14
+                                radius: AppTheme.radiusSmall
+                                color: Qt.alpha(AppTheme.warning, 0.12)
+                                border.color: Qt.alpha(AppTheme.warning, 0.4)
+                                RowLayout {
+                                    id: engramWarnRow
+                                    anchors.fill: parent
+                                    anchors.margins: 7
+                                    spacing: 8
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: "Engram table detected — select or upgrade to a llama.cpp runtime advertising --lazy-mode to enable SSD, RAM, or GPU Engram offload."
+                                        color: AppTheme.warning
+                                        font.pixelSize: AppTheme.fontSmall
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    AppButton {
+                                        text: "Runtimes…"
+                                        flat: true
+                                        onClicked: { root.close(); root.openRuntimes() }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1066,17 +1186,10 @@ Drawer {
                             RowLayout {
                                 visible: root.hasMTP
                                 Layout.fillWidth: true
-                                Label { text: "Use fused Multi-Token Prediction (draft-mtp)"; color: AppTheme.text; Layout.fillWidth: true }
+                                Label { text: "Built-in Multi-Token Prediction (draft-mtp)"; color: AppTheme.text; Layout.fillWidth: true }
                                 AppSwitch {
-                                    checked: root.settings.spec_type === "draft-mtp" && !root.settings.draft_model
-                                    onToggled: {
-                                        if (checked) {
-                                            root.setSetting("draft_model", "")
-                                            root.setSetting("spec_type", "draft-mtp")
-                                        } else if (root.settings.spec_type === "draft-mtp") {
-                                            root.setSetting("spec_type", "")
-                                        }
-                                    }
+                                    checked: root.settings.spec_type === "draft-mtp" && !(root.settings.draft_model && root.settings.draft_model !== "")
+                                    onToggled: root.setSetting("spec_type", checked ? "draft-mtp" : "")
                                 }
                             }
                             FormField {

@@ -14,42 +14,45 @@ type UISummary struct {
 	// Kind is one of:
 	//   "chat" | "block_diffusion" | "diffusion_image" | "diffusion_video" |
 	//   "embedding" | "reranker" | "speculative_draft"
-	Kind            string         `json:"kind"`
-	Family          string         `json:"family,omitempty"`
-	CanChat         bool           `json:"can_chat"`
-	CanQuantize     bool           `json:"can_quantize"`
-	IsImageGen      bool           `json:"is_image_gen"`
-	IsLooped        bool           `json:"is_looped"`
-	NeedsJinja      bool           `json:"needs_jinja"`
-	HasVision       bool           `json:"has_vision"`
-	HasAudio        bool           `json:"has_audio"`
-	HasMTP          bool           `json:"has_mtp"`
-	CanPreserve     bool           `json:"can_preserve_reasoning"`
-	SpecType        string         `json:"spec_type,omitempty"`
-	Loop            *gguf.LoopInfo `json:"loop,omitempty"`
-	MinRuntimeBuild int            `json:"min_runtime_build,omitempty"`
-	Badges          []string       `json:"badges"`
+	Kind            string           `json:"kind"`
+	Family          string           `json:"family,omitempty"`
+	CanChat         bool             `json:"can_chat"`
+	CanQuantize     bool             `json:"can_quantize"`
+	IsImageGen      bool             `json:"is_image_gen"`
+	IsLooped        bool             `json:"is_looped"`
+	NeedsJinja      bool             `json:"needs_jinja"`
+	HasVision       bool             `json:"has_vision"`
+	HasAudio        bool             `json:"has_audio"`
+	HasMTP          bool             `json:"has_mtp"`
+	CanPreserve     bool             `json:"can_preserve_reasoning"`
+	SpecType        string           `json:"spec_type,omitempty"`
+	Loop            *gguf.LoopInfo   `json:"loop,omitempty"`
+	HasEngram       bool             `json:"has_engram"`
+	Engram          *gguf.EngramInfo `json:"engram,omitempty"`
+	MinRuntimeBuild int              `json:"min_runtime_build,omitempty"`
+	Badges          []string         `json:"badges"`
 }
 
 // ComputeUISummary builds a deterministic UI classification from a Model and
 // its parsed GGUF/diffusion metadata.
 func ComputeUISummary(m Model) *UISummary {
 	var meta struct {
-		Modality         string         `json:"modality"`
-		DiffusionKind    string         `json:"diffusion_kind"`
-		SDFamily         string         `json:"sd_family"`
-		IsDiffusion      bool           `json:"is_diffusion"`
-		IsEmbedding      bool           `json:"is_embedding"`
-		IsReranker       bool           `json:"is_reranker"`
-		SpeculativeDraft bool           `json:"speculative_draft"`
-		SpecType         string         `json:"spec_type"`
-		HasMTP           bool           `json:"has_mtp"`
-		Multimodal       bool           `json:"multimodal"`
-		HasVision        bool           `json:"has_vision"`
-		HasAudio         bool           `json:"has_audio"`
-		BlockCount       uint32         `json:"block_count"`
-		Reasoning        gguf.Reasoning `json:"reasoning"`
-		Loop             *gguf.LoopInfo `json:"loop"`
+		Modality         string           `json:"modality"`
+		DiffusionKind    string           `json:"diffusion_kind"`
+		SDFamily         string           `json:"sd_family"`
+		IsDiffusion      bool             `json:"is_diffusion"`
+		IsEmbedding      bool             `json:"is_embedding"`
+		IsReranker       bool             `json:"is_reranker"`
+		SpeculativeDraft bool             `json:"speculative_draft"`
+		SpecType         string           `json:"spec_type"`
+		HasMTP           bool             `json:"has_mtp"`
+		Multimodal       bool             `json:"multimodal"`
+		HasVision        bool             `json:"has_vision"`
+		HasAudio         bool             `json:"has_audio"`
+		BlockCount       uint32           `json:"block_count"`
+		Reasoning        gguf.Reasoning   `json:"reasoning"`
+		Loop             *gguf.LoopInfo   `json:"loop"`
+		Engram           *gguf.EngramInfo `json:"engram"`
 	}
 	if len(m.Metadata) > 0 {
 		_ = json.Unmarshal(m.Metadata, &meta)
@@ -139,6 +142,17 @@ func ComputeUISummary(m Model) *UISummary {
 		} else {
 			out.Badges = append(out.Badges, fmt.Sprintf("Looped %d×", loop.LoopCount))
 		}
+	}
+
+	// Engram / Per-Layer Embedding detection (prefer stored EngramInfo, else arch fallback).
+	engram := meta.Engram
+	if engram == nil && gguf.IsEngramArch(m.Architecture) {
+		engram = gguf.DetectEngramMetadata(m.Architecture, nil)
+	}
+	if engram != nil && engram.HasEngram {
+		out.HasEngram = true
+		out.Engram = engram
+		out.Badges = append(out.Badges, "Engram")
 	}
 
 	multimodal := m.ProjectorPath != "" || meta.Multimodal || meta.HasVision || meta.HasAudio

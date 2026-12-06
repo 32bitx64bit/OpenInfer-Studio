@@ -93,6 +93,13 @@ var knownFlags = map[string]string{
 	"--loop-count":            "n-loops",
 	"--early-exit-threshold":  "early-exit-threshold",
 	"--spec-loop-draft":       "spec-loop-draft",
+	"--lazy-mode":             "lazy-mode",
+	"--tensor-read-lazy":      "lazy-mode",
+	"--load-mode":             "load-mode",
+	"--override-tensor":       "override-tensor",
+	"--ple":                   "ple",
+	"--shard":                 "shard",
+	"--ngram-load-mode":       "ngram-load-mode",
 }
 
 // flagRe finds long flags anywhere in help text (help formats vary wildly
@@ -209,4 +216,15 @@ func SupportsFlag(caps []string, help, flag string) bool {
 	}
 	// Unknown to us: permit only if the runtime's own help mentions it.
 	return strings.Contains(help, flag)
+}
+
+// SupportsEngramOffload reports whether a llama.cpp runtime advertises the
+// lazy-loading flags required for Engram / Per-Layer Embedding (PLE)
+// offloading (SSD hot-load, resident RAM offload, or GPU placement on models
+// such as Qwen 4). Older llama.cpp builds that only pre-dated --lazy-mode
+// return false.
+func SupportsEngramOffload(caps []string, help string) bool {
+	return SupportsFlag(caps, help, "--lazy-mode") ||
+		SupportsFlag(caps, help, "--tensor-read-lazy") ||
+		SupportsFlag(caps, help, "--ngram-load-mode")
 }

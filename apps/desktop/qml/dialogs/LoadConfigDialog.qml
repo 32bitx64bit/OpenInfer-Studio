@@ -49,6 +49,7 @@ Dialog {
 
     property var settings: ({
         "context_length": 4096, "gpu_offload": "all", "gpu_layers": 0,
+        "engram_offload": "auto",
         "threads": 0, "flash_attention": "auto", "parallel": 0,
         "batch_size": 0, "ubatch_size": 0, "cache_type_k": "", "cache_type_v": "",
         "no_mmap": false, "mlock": false, "main_gpu": -1, "split_mode": "",
@@ -112,6 +113,27 @@ Dialog {
         if (root.isEmbedding) return false
         if (!root.model || !root.model.metadata) return false
         return !!root.model.metadata.has_mtp
+    }
+    readonly property bool hasEngram: {
+        if (root.estimate && (root.estimate.engram_bytes || 0) > 0) return true
+        if (!root.model) return false
+        if (root.model.ui_summary && root.model.ui_summary.has_engram) return true
+        return !!(root.model.metadata && root.model.metadata.engram && root.model.metadata.engram.has_engram)
+    }
+    readonly property var activeRuntimeObj: {
+        var list = root.runtimes || []
+        var want = root.selectedRuntime || (root.model ? (root.model.pinned_runtime || "") : "")
+        if (want !== "") {
+            for (var i = 0; i < list.length; i++) if (list[i].id === want) return list[i]
+        }
+        for (var j = 0; j < list.length; j++) if (list[j].preferred) return list[j]
+        return list.length > 0 ? list[0] : null
+    }
+    readonly property bool runtimeSupportsEngram: {
+        var rt = root.activeRuntimeObj
+        if (!rt) return false
+        if (rt.supports_engram_offload) return true
+        return !!(rt.capabilities && (rt.capabilities.indexOf("lazy-mode") >= 0 || rt.capabilities.indexOf("ngram-load-mode") >= 0))
     }
 
     function isMultimodal(m) {
@@ -180,6 +202,7 @@ Dialog {
         var defaultMTP = !!(meta.has_mtp && !meta.speculative_draft && !embedder)
         var next = {
             "context_length": 4096, "gpu_offload": "all", "gpu_layers": 0,
+            "engram_offload": "auto",
             "threads": 0, "flash_attention": "auto", "parallel": 0,
             "batch_size": 0, "ubatch_size": 0, "cache_type_k": "", "cache_type_v": "",
             "no_mmap": false, "mlock": false, "main_gpu": -1, "split_mode": "",
@@ -959,6 +982,43 @@ Dialog {
                             color: AppTheme.textFaint
                             font.pixelSize: AppTheme.fontSmall
                         }
+                    }
+                }
+
+                FormField {
+                    visible: root.hasEngram
+                    Layout.fillWidth: true
+                    label: "Engram offload"
+                    hint: {
+                        if (!root.runtimeSupportsEngram)
+                            return "Selected llama.cpp build does not advertise --lazy-mode; upgrade runtime to enable Engram offload."
+                        var mode = root.settings.engram_offload || "auto"
+                        var rec = root.estimate ? (root.estimate.engram_recommended || root.estimate.engram_offload || "") : ""
+                        if (mode === "ssd") return "SSD (hot load) — streams rows on demand via mmap with minimal RAM/VRAM."
+                        if (mode === "ram") return "RAM offload — faster lookups; keeps Engram table resident in system RAM."
+                        if (mode === "gpu") return "Full on GPU — keeps Engram table in VRAM for peak speed."
+                        if (rec === "ram") return "Default: RAM offload (fits available system RAM)."
+                        if (rec === "ssd") return "Default: SSD hot load (insufficient free system RAM)."
+                        return "Default: RAM offload when system RAM can accommodate it, otherwise SSD hot load."
+                    }
+                    argName: "--lazy-mode"
+                    AppComboBox {
+                        enabled: root.runtimeSupportsEngram
+                        model: [
+                            { "text": "Auto (RAM if fits, else SSD)", "value": "auto" },
+                            { "text": "RAM offload (faster, uses RAM)", "value": "ram" },
+                            { "text": "SSD (hot load via mmap)", "value": "ssd" },
+                            { "text": "Full on GPU (uses VRAM)", "value": "gpu" }
+                        ]
+                        textRole: "text"
+                        currentIndex: {
+                            var v = root.settings.engram_offload || "auto"
+                            if (v === "ram") return 1
+                            if (v === "ssd") return 2
+                            if (v === "gpu") return 3
+                            return 0
+                        }
+                        onActivated: function(i) { root.setSetting("engram_offload", model[i].value) }
                     }
                 }
 

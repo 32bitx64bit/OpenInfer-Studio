@@ -44,27 +44,28 @@ type Manifest struct {
 
 // Runtime is the UI view of an installed build.
 type Runtime struct {
-	ID             string   `json:"id"`
-	Source         string   `json:"source"`
-	ReleaseID      string   `json:"release_id"`
-	Build          string   `json:"build"`
-	Commit         string   `json:"commit"`
-	Platform       string   `json:"platform"`
-	Architecture   string   `json:"architecture"`
-	Backend        string   `json:"backend"`
-	DownloadURL    string   `json:"download_url"`
-	ArchiveSHA256  string   `json:"archive_sha256"`
-	InstalledAt    string   `json:"installed_at"`
-	InstallDir     string   `json:"install_dir"`
-	ExecutablePath string   `json:"executable_path"`
-	VersionOutput  string   `json:"version_output"`
-	HelpOutput     string   `json:"help_output,omitempty"`
-	Preferred      bool     `json:"preferred"`
-	Healthy        bool     `json:"healthy"`
-	BuildNumber    int      `json:"build_number,omitempty"`
-	SupportsLooped bool     `json:"supports_looped"`
-	Capabilities   []string `json:"capabilities"`
-	UsedByModels   []string `json:"used_by_models"`
+	ID                    string   `json:"id"`
+	Source                string   `json:"source"`
+	ReleaseID             string   `json:"release_id"`
+	Build                 string   `json:"build"`
+	Commit                string   `json:"commit"`
+	Platform              string   `json:"platform"`
+	Architecture          string   `json:"architecture"`
+	Backend               string   `json:"backend"`
+	DownloadURL           string   `json:"download_url"`
+	ArchiveSHA256         string   `json:"archive_sha256"`
+	InstalledAt           string   `json:"installed_at"`
+	InstallDir            string   `json:"install_dir"`
+	ExecutablePath        string   `json:"executable_path"`
+	VersionOutput         string   `json:"version_output"`
+	HelpOutput            string   `json:"help_output,omitempty"`
+	Preferred             bool     `json:"preferred"`
+	Healthy               bool     `json:"healthy"`
+	BuildNumber           int      `json:"build_number,omitempty"`
+	SupportsLooped        bool     `json:"supports_looped"`
+	SupportsEngramOffload bool     `json:"supports_engram_offload"`
+	Capabilities          []string `json:"capabilities"`
+	UsedByModels          []string `json:"used_by_models"`
 }
 
 type EventSink interface {
@@ -126,9 +127,28 @@ func (m *Manager) List() ([]Runtime, error) {
 			}
 		}
 		r.Capabilities, _ = m.capabilities(r.ID)
+		var helpText string
+		if r.InstallDir != "" {
+			if hb, herr := os.ReadFile(filepath.Join(r.InstallDir, "help.txt")); herr == nil && len(hb) > 0 {
+				helpText = string(hb)
+				// Merge newly recognized flags parsed from captured --help so
+				// already-installed runtimes expose new capabilities without reinstall.
+				seen := make(map[string]bool, len(r.Capabilities))
+				for _, c := range r.Capabilities {
+					seen[c] = true
+				}
+				for _, c := range ParseCapabilities(helpText) {
+					if !seen[c] {
+						seen[c] = true
+						r.Capabilities = append(r.Capabilities, c)
+					}
+				}
+			}
+		}
 		if r.Capabilities == nil {
 			r.Capabilities = []string{}
 		}
+		r.SupportsEngramOffload = !isDiff && SupportsEngramOffload(r.Capabilities, helpText)
 		r.UsedByModels, _ = m.usedBy(r.ID)
 		if r.UsedByModels == nil {
 			r.UsedByModels = []string{}

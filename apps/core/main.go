@@ -135,6 +135,18 @@ func main() {
 	rt := runtimes.NewManager(db.DB, layout.Runtimes, dl, hub, logs.Logger("runtimes", slog.LevelInfo).Logger)
 	im := instances.NewManager(db.DB, rt, lib, hub, logs.Logger("instances", slog.LevelInfo).Logger,
 		layout.InstLogs, layout.Temp, layout.CacheDir)
+	im.SetMemoryProbe(func() (uint64, uint64) {
+		hw := hardware.Detect(layout.Models, layout.Runtimes)
+		var vram uint64
+		for _, g := range hw.GPUs {
+			vram += g.VRAM
+		}
+		ramAvail := hw.RAMAvailable
+		if ramAvail == 0 && hw.RAMTotal > 0 {
+			ramAvail = hw.RAMTotal / 2
+		}
+		return vram, ramAvail
+	})
 	media := mediagen.NewManager(db.DB, layout, rt, lib, hub, logs.Logger("media", slog.LevelInfo).Logger)
 	if err := media.RecoverAfterRestart(); err != nil {
 		log.Warn("media job recovery failed", "err", err)

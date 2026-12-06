@@ -215,6 +215,21 @@ Item {
         return null
     }
 
+    function hasEngramModel(m) {
+        if (!m) return false
+        if (m.ui_summary && m.ui_summary.has_engram) return true
+        return !!(m.metadata && m.metadata.engram && m.metadata.engram.has_engram)
+    }
+
+    function engramInfo(m) {
+        if (!m) return null
+        if (m.ui_summary && m.ui_summary.engram && m.ui_summary.engram.has_engram)
+            return m.ui_summary.engram
+        if (m.metadata && m.metadata.engram && m.metadata.engram.has_engram)
+            return m.metadata.engram
+        return null
+    }
+
     function modelBadges(m) {
         if (!m) return []
         if (m.ui_summary && m.ui_summary.badges && m.ui_summary.badges.length > 0)

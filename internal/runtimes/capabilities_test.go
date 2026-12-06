@@ -83,3 +83,44 @@ func TestSupportsFlag(t *testing.T) {
 		t.Error("future flag present in help should be permitted")
 	}
 }
+
+func TestParseCapabilitiesEngramOffload(t *testing.T) {
+	if SupportsEngramOffload(ParseCapabilities(fakeHelp), fakeHelp) {
+		t.Fatal("legacy help without --lazy-mode must not report Engram offload support")
+	}
+	// --override-tensor alone (older llama.cpp before --lazy-mode) is not enough.
+	oldOTHelp := fakeHelp + "\n  -ot, --override-tensor PATTERN=BUFT\n"
+	if SupportsEngramOffload(ParseCapabilities(oldOTHelp), oldOTHelp) {
+		t.Fatal("--override-tensor alone must not claim full Engram offload support")
+	}
+
+	modernHelp := fakeHelp + `
+  -lm,  --load-mode MODE         auto|none|mmap|mlock|mmap+mlock|dio
+  -lzm, --lazy-mode MODE         auto|on|off
+  -ot,  --override-tensor SPEC   override tensor buffer type
+        --ple FILE               external PLE / engram shard
+        --shard FILE             extra GGUF shard
+`
+	caps := ParseCapabilities(modernHelp)
+	for _, want := range []string{"load-mode", "lazy-mode", "override-tensor", "ple", "shard"} {
+		found := false
+		for _, c := range caps {
+			if c == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("capability %q missing from %v", want, caps)
+		}
+	}
+	if !SupportsEngramOffload(caps, modernHelp) {
+		t.Fatal("expected modern llama.cpp help to report SupportsEngramOffload=true")
+	}
+
+	// Earlier PR spelling (--tensor-read-lazy) is also recognized.
+	earlyHelp := fakeHelp + "\n  --tensor-read-lazy MODE\n"
+	if !SupportsEngramOffload(ParseCapabilities(earlyHelp), earlyHelp) {
+		t.Fatal("expected --tensor-read-lazy to satisfy SupportsEngramOffload")
+	}
+}

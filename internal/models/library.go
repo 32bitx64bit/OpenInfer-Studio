@@ -517,6 +517,12 @@ func (l *Library) Scan() (int, error) {
 		// community draft names that still use a normal architecture string.
 		md.ApplySpeculativeFlags(primary)
 		md.ApplyEmbeddingFlags(primary)
+		// Collect shard paths so Engram/PLE detection can inspect non-primary
+		// shards of split GGUFs (such as Qwen 4).
+		shardPaths := make([]string, len(files))
+		for i, f := range files {
+			shardPaths[i] = f.path
+		}
 		// Tensor-name evidence for KV-less SD-GGUF conversions
 		// (e.g. Qwen-Image): diffusion transformer signatures cannot be
 		// seen in KV, so read the tensor table before flagging.
@@ -639,6 +645,12 @@ func (l *Library) Scan() (int, error) {
 		}
 		if md.Reasoning.Controllable() || md.Reasoning.CanPreserve {
 			meta["reasoning"] = md.Reasoning
+		}
+		if md.Loop != nil && md.Loop.IsLooped {
+			meta["loop"] = md.Loop
+		}
+		if engram := gguf.DetectEngramFiles(shardPaths, md); engram != nil && engram.HasEngram {
+			meta["engram"] = engram
 		}
 		metaJSON, _ := json.Marshal(meta)
 		id := stableID(primary)

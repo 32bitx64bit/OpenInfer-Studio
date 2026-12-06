@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/openinfer/openinfer-studio/internal/diagnostics"
 	"github.com/openinfer/openinfer-studio/internal/gguf"
+	"github.com/openinfer/openinfer-studio/internal/hardware"
 	"github.com/openinfer/openinfer-studio/internal/models"
 	"github.com/openinfer/openinfer-studio/internal/processes"
 	"github.com/openinfer/openinfer-studio/internal/runtimes"
@@ -91,6 +92,12 @@ type Manager struct {
 	library        *models.Library
 	maxLoaded      int
 	startupTimeout time.Duration
+	memProbe       func() (vram uint64, ramAvail uint64)
+
+	hwMu        sync.Mutex
+	hwVRAM      uint64
+	hwRAMAvail  uint64
+	hwSampledAt time.Time
 
 	mu        sync.Mutex
 	instances map[string]*liveInstance // keyed by model ID (one per model)
@@ -117,6 +124,58 @@ func (m *Manager) SetMaxLoaded(n int) {
 func (m *Manager) SetStartupTimeout(d time.Duration) {
 	if d >= 10*time.Second && d <= time.Hour {
 		m.startupTimeout = d
+	}
+}
+
+// SetMemoryProbe injects a VRAM + available-RAM reader used when resolving
+// automatic hardware-aware defaults such as Engram offload placement.
+func (m *Manager) SetMemoryProbe(fn func() (vram uint64, ramAvail uint64)) {
+	m.hwMu.Lock()
+	m.memProbe = fn
+	m.hwSampledAt = time.Time{}
+	m.hwMu.Unlock()
+}
+
+func (m *Manager) currentMemory() (vram uint64, ramAvail uint64) {
+	m.hwMu.Lock()
+	probe := m.memProbe
+	if !m.hwSampledAt.IsZero() && time.Since(m.hwSampledAt) < 10*time.Second {
+		v, r := m.hwVRAM, m.hwRAMAvail
+		m.hwMu.Unlock()
+		return v, r
+	}
+	m.hwMu.Unlock()
+
+	if probe != nil {
+		vram, ramAvail = probe()
+	} else {
+		info := hardware.Detect("", "")
+		for _, g := range info.GPUs {
+			vram += g.VRAM
+		}
+		ramAvail = info.RAMAvailable
+		if ramAvail == 0 && info.RAMTotal > 0 {
+			ramAvail = info.RAMTotal / 2
+		}
+	}
+	m.hwMu.Lock()
+	m.hwVRAM, m.hwRAMAvail, m.hwSampledAt = vram, ramAvail, time.Now()
+	m.hwMu.Unlock()
+	return vram, ramAvail
+}
+
+func (m *Manager) buildContextFor(mdl *models.Model, rt *runtimes.Runtime, s LoadSettings) BuildContext {
+	vram, ramAvail := m.currentMemory()
+	est, engram := EstimateModel(mdl, s, vram, ramAvail)
+	backend := ""
+	if rt != nil {
+		backend = rt.Backend
+	}
+	return BuildContext{
+		Backend:        backend,
+		Engram:         engram,
+		ResolvedEngram: est.EngramOffload,
+		EngramReason:   est.EngramReason,
 	}
 }
 
@@ -232,8 +291,9 @@ func (m *Manager) Preview(modelID string, s LoadSettings) (BuildResult, error) {
 		// even when runtime_capabilities was snapshotted on an older build.
 		caps = runtimes.ParseCapabilities(help)
 	}
-	br := BuildArgs(s, mdl.PrimaryPath, mdl.ProjectorPath, caps, help,
-		"127.0.0.1", 0, "<generated-per-process>")
+	bctx := m.buildContextFor(mdl, rt, s)
+	br := BuildArgsWithContext(s, mdl.PrimaryPath, mdl.ProjectorPath, caps, help,
+		"127.0.0.1", 0, "<generated-per-process>", bctx)
 	br.Resolutions = append([]Resolution{{
 		Setting: "Runtime", Auto: s.RuntimeID, Resolved: rt.ID + " (" + rt.Backend + ")",
 	}}, br.Resolutions...)
@@ -413,7 +473,8 @@ func (m *Manager) Start(modelID string, s LoadSettings) (*Instance, error) {
 		if help != "" {
 			caps = runtimes.ParseCapabilities(help)
 		}
-		br = BuildArgs(s, mdl.PrimaryPath, mdl.ProjectorPath, caps, help, "127.0.0.1", port, apiKey)
+		bctx := m.buildContextFor(mdl, rt, s)
+		br = BuildArgsWithContext(s, mdl.PrimaryPath, mdl.ProjectorPath, caps, help, "127.0.0.1", port, apiKey, bctx)
 	}
 
 	instID := uuid.NewString()

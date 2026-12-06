@@ -13,12 +13,13 @@ import (
 // LoadSettings is the user-facing model-load configuration.
 // Numeric zero values select automatic defaults unless noted.
 type LoadSettings struct {
-	ContextLength  int     `json:"context_length"`  // 0 = model default
-	GPUOffload     string  `json:"gpu_offload"`     // auto|all|none|custom
-	GPULayers      int     `json:"gpu_layers"`      // used when GPUOffload == custom
-	Threads        int     `json:"threads"`         // 0 = auto
-	FlashAttention string  `json:"flash_attention"` // auto|on|off
-	Parallel       int     `json:"parallel"`        // 0 = default 1
+	ContextLength  int     `json:"context_length"`           // 0 = model default
+	GPUOffload     string  `json:"gpu_offload"`              // auto|all|none|custom
+	GPULayers      int     `json:"gpu_layers"`               // used when GPUOffload == custom
+	EngramOffload  string  `json:"engram_offload,omitempty"` // ""|auto|ram|ssd|gpu (for Engram/PLE models like Qwen 4)
+	Threads        int     `json:"threads"`                  // 0 = auto
+	FlashAttention string  `json:"flash_attention"`          // auto|on|off
+	Parallel       int     `json:"parallel"`                 // 0 = default 1
 	BatchSize      int     `json:"batch_size"`
 	UBatchSize     int     `json:"ubatch_size"`
 	CacheTypeK     string  `json:"cache_type_k"` // "" = default
@@ -126,11 +127,27 @@ type BuildResult struct {
 	Warnings    []string     `json:"warnings"` // unsupported settings dropped
 }
 
+// BuildContext supplies optional model/runtime context that informs
+// hardware-aware flag generation (such as Engram/PLE tensor placement).
+type BuildContext struct {
+	Backend        string           // runtime backend: cuda|vulkan|hip|metal|sycl|cpu
+	Engram         *gguf.EngramInfo // detected Engram/PLE metadata (nil for non-Engram models)
+	ResolvedEngram string           // "ram"|"ssd"|"gpu" when auto was resolved upstream
+	EngramReason   string           // human explanation for auto resolution
+}
+
 // BuildArgs generates the llama-server argument vector. Flags unsupported by
 // the selected runtime (per its captured --help) are dropped with warnings,
 // never blindly passed. host/port/apiKey are backend-generated.
 func BuildArgs(s LoadSettings, modelPath, projectorPath string,
 	caps []string, help, host string, port int, apiKey string) BuildResult {
+	return BuildArgsWithContext(s, modelPath, projectorPath, caps, help, host, port, apiKey, BuildContext{})
+}
+
+// BuildArgsWithContext generates the llama-server argument vector using
+// optional model and runtime context (e.g. detected Engram table + backend).
+func BuildArgsWithContext(s LoadSettings, modelPath, projectorPath string,
+	caps []string, help, host string, port int, apiKey string, ctx BuildContext) BuildResult {
 
 	var args []string
 	var res []Resolution
@@ -278,11 +295,110 @@ func BuildArgs(s LoadSettings, modelPath, projectorPath string,
 		add("--cache-type-v", s.CacheTypeV)
 		res = append(res, Resolution{"KV cache V", "auto", s.CacheTypeV})
 	}
+	// Pre-resolve Engram / PLE offload mode so mmap/mlock handling below can
+	// stay consistent with SSD hot-loading (which requires memory mapping).
+	reqEngram := strings.ToLower(strings.TrimSpace(s.EngramOffload))
+	explicitEngram := reqEngram == "ssd" || reqEngram == "ram" || reqEngram == "gpu"
+	modelHasEngram := ctx.Engram != nil && ctx.Engram.HasEngram
+	engramSupported := runtimes.SupportsEngramOffload(caps, help)
+	effectiveEngram := ""
+	engramOrigin := "auto"
+	if modelHasEngram || explicitEngram {
+		if !engramSupported {
+			if explicitEngram {
+				warn = append(warn, "engram offload requires a llama.cpp runtime advertising --lazy-mode; setting skipped")
+			} else {
+				warn = append(warn, "selected llama.cpp runtime does not advertise --lazy-mode; Engram offload is unavailable on this build")
+			}
+		} else {
+			if explicitEngram {
+				effectiveEngram = reqEngram
+				engramOrigin = "explicit"
+			} else {
+				effectiveEngram = strings.ToLower(strings.TrimSpace(ctx.ResolvedEngram))
+				if effectiveEngram == "" {
+					effectiveEngram = "ram"
+				}
+				engramOrigin = "auto"
+			}
+			if effectiveEngram == "gpu" && (s.GPUOffload == "none" || strings.EqualFold(ctx.Backend, runtimes.BackendCPU)) {
+				warn = append(warn, "GPU Engram offload requires GPU layer offload; falling back to RAM offload")
+				effectiveEngram = "ram"
+			}
+		}
+	}
+
 	if s.NoMmap {
-		add("--no-mmap")
+		if effectiveEngram == "ssd" {
+			warn = append(warn, "--no-mmap skipped because SSD Engram hot-load requires memory mapping")
+		} else {
+			add("--no-mmap")
+		}
 	}
 	if s.MLock {
-		add("--mlock")
+		if effectiveEngram == "ssd" {
+			warn = append(warn, "--mlock skipped because SSD Engram hot-load streams pages on demand instead of locking in RAM")
+		} else {
+			add("--mlock")
+		}
+	}
+	if effectiveEngram != "" {
+		pat := gguf.DefaultEngramTensorPattern
+		if ctx.Engram != nil && strings.TrimSpace(ctx.Engram.Pattern) != "" {
+			pat = strings.TrimSpace(ctx.Engram.Pattern)
+		}
+		emitLazy := func(on bool) {
+			lazyVal := "off"
+			ngramVal := "resident"
+			if on {
+				lazyVal = "on"
+				ngramVal = "read"
+			}
+			switch {
+			case runtimes.SupportsFlag(caps, help, "--lazy-mode"):
+				add("--lazy-mode", lazyVal)
+			case runtimes.SupportsFlag(caps, help, "--tensor-read-lazy"):
+				add("--tensor-read-lazy", lazyVal)
+			case runtimes.SupportsFlag(caps, help, "--ngram-load-mode"):
+				add("--ngram-load-mode", ngramVal)
+			}
+		}
+		switch effectiveEngram {
+		case "ssd":
+			if runtimes.SupportsFlag(caps, help, "--load-mode") {
+				add("--load-mode", "mmap")
+			}
+			emitLazy(true)
+			if runtimes.SupportsFlag(caps, help, "--override-tensor") {
+				add("--override-tensor", pat+"=CPU")
+			}
+			label := "SSD (hot load)"
+			if engramOrigin == "auto" && ctx.EngramReason != "" {
+				label += " — " + ctx.EngramReason
+			}
+			res = append(res, Resolution{"Engram offload", engramOrigin, label})
+		case "ram":
+			emitLazy(false)
+			if runtimes.SupportsFlag(caps, help, "--override-tensor") {
+				add("--override-tensor", pat+"=CPU")
+			}
+			label := "RAM offload"
+			if engramOrigin == "auto" && ctx.EngramReason != "" {
+				label += " — " + ctx.EngramReason
+			}
+			res = append(res, Resolution{"Engram offload", engramOrigin, label})
+		case "gpu":
+			emitLazy(false)
+			buft := gpuBufferType(ctx.Backend, s.Device, s.MainGPU)
+			if buft != "" && runtimes.SupportsFlag(caps, help, "--override-tensor") {
+				add("--override-tensor", pat+"="+buft)
+			}
+			label := "Full on GPU"
+			if buft != "" {
+				label += " (" + buft + ")"
+			}
+			res = append(res, Resolution{"Engram offload", engramOrigin, label})
+		}
 	}
 	if s.NUMA != "" {
 		add("--numa", s.NUMA)
@@ -640,4 +756,37 @@ func FilterEnv(overrides map[string]string) (map[string]string, []string) {
 		}
 	}
 	return out, rejected
+}
+
+// gpuBufferType returns the llama.cpp ggml backend buffer type name used by
+// --override-tensor (e.g. CUDA0, Vulkan0, ROCm0, MTL0, SYCL0) for the active
+// runtime backend, respecting explicit --device or --main-gpu overrides.
+func gpuBufferType(backend, device string, mainGPU int) string {
+	if dev := strings.TrimSpace(device); dev != "" {
+		for _, tok := range strings.Split(dev, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" || strings.EqualFold(t, "none") || strings.EqualFold(t, "cpu") {
+				continue
+			}
+			return t
+		}
+	}
+	idx := 0
+	if mainGPU >= 0 {
+		idx = mainGPU
+	}
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case runtimes.BackendCUDA:
+		return fmt.Sprintf("CUDA%d", idx)
+	case runtimes.BackendHIP, "rocm":
+		return fmt.Sprintf("ROCm%d", idx)
+	case runtimes.BackendVulkan:
+		return fmt.Sprintf("Vulkan%d", idx)
+	case runtimes.BackendMetal:
+		return fmt.Sprintf("MTL%d", idx)
+	case runtimes.BackendSYCL:
+		return fmt.Sprintf("SYCL%d", idx)
+	default:
+		return ""
+	}
 }

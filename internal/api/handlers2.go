@@ -249,6 +249,13 @@ func decodeSettings(w http.ResponseWriter, r *http.Request) (instances.LoadSetti
 		writeErr(w, 400, "invalid gpu_offload value", nil)
 		return s, false
 	}
+	switch strings.ToLower(strings.TrimSpace(s.EngramOffload)) {
+	case "", "auto", "ram", "ssd", "gpu":
+		s.EngramOffload = strings.ToLower(strings.TrimSpace(s.EngramOffload))
+	default:
+		writeErr(w, 400, "invalid engram_offload value", nil)
+		return s, false
+	}
 	switch s.FlashAttention {
 	case "", "auto", "on", "off":
 	default:
@@ -383,126 +390,16 @@ func (h *handlers) estimateLoad(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "model not found", err)
 		return
 	}
-	var meta struct {
-		BlockCount            uint32         `json:"block_count"`
-		HeadCountKV           uint32         `json:"head_count_kv"`
-		HeadCountKVLayers     []uint32       `json:"head_count_kv_layers"`
-		HeadDim               uint32         `json:"head_dim"`
-		ValueDim              uint32         `json:"value_dim"`
-		HeadDimSWA            uint32         `json:"head_dim_swa"`
-		ValueDimSWA           uint32         `json:"value_dim_swa"`
-		SlidingWindow         uint32         `json:"sliding_window"`
-		SlidingWindowPattern  []bool         `json:"sliding_window_pattern"`
-		SharedKVLayers        uint32         `json:"shared_kv_layers"`
-		FullAttentionInterval uint32         `json:"full_attention_interval"`
-		SSMStateSize          uint32         `json:"ssm_state_size"`
-		SSMInnerSize          uint32         `json:"ssm_inner_size"`
-		EmbeddingLength       uint32         `json:"embedding_length"`
-		HasVision             bool           `json:"has_vision"`
-		HasAudio              bool           `json:"has_audio"`
-		Loop                  *gguf.LoopInfo `json:"loop"`
-	}
-	_ = json.Unmarshal(m.Metadata, &meta)
-	// Prefer a live GGUF header parse for architecture/KV fields. Library
-	// metadata_json can lag behind parser improvements (SWA, hybrid, looped, etc.).
-	if md, err := gguf.ParseFile(m.PrimaryPath); err == nil {
-		if md.BlockCount > 0 {
-			meta.BlockCount = md.BlockCount
-		}
-		if md.HeadCountKV > 0 {
-			meta.HeadCountKV = md.HeadCountKV
-		}
-		if len(md.HeadCountKVLayers) > 0 {
-			meta.HeadCountKVLayers = md.HeadCountKVLayers
-		}
-		if md.HeadDim > 0 {
-			meta.HeadDim = md.HeadDim
-		}
-		if md.ValueDim > 0 {
-			meta.ValueDim = md.ValueDim
-		}
-		meta.HeadDimSWA = md.HeadDimSWA
-		meta.ValueDimSWA = md.ValueDimSWA
-		meta.SlidingWindow = md.SlidingWindow
-		meta.SlidingWindowPattern = md.SlidingWindowPattern
-		meta.SharedKVLayers = md.SharedKVLayers
-		meta.FullAttentionInterval = md.FullAttentionInterval
-		meta.SSMStateSize = md.SSMStateSize
-		meta.SSMInnerSize = md.SSMInnerSize
-		if md.Embedding > 0 {
-			meta.EmbeddingLength = md.Embedding
-		}
-		if md.Loop != nil {
-			meta.Loop = md.Loop
-		}
-	}
-
 	hw := h.hardwareInfo()
 	var vram uint64
 	for _, g := range hw.GPUs {
 		vram += g.VRAM
 	}
-	offload := s.GPUOffload != "none"
-	var proj int64
-	if m.ProjectorPath != "" {
-		if st, err := os.Stat(m.ProjectorPath); err == nil {
-			proj = st.Size()
-		}
+	ramAvail := hw.RAMAvailable
+	if ramAvail == 0 && hw.RAMTotal > 0 {
+		ramAvail = hw.RAMTotal / 2
 	}
-	var draftWeights int64
-	if s.DraftModel != "" {
-		if st, err := os.Stat(s.DraftModel); err == nil {
-			draftWeights = st.Size()
-		}
-	}
-	// Resolve offloaded layer count for GPU/CPU placement.
-	offloaded := meta.BlockCount
-	switch s.GPUOffload {
-	case "none":
-		offloaded = 0
-	case "custom":
-		if s.GPULayers > 0 {
-			offloaded = uint32(s.GPULayers)
-		} else {
-			offloaded = 0
-		}
-		if meta.BlockCount > 0 && offloaded > meta.BlockCount {
-			offloaded = meta.BlockCount
-		}
-	default: // auto|all
-		if meta.BlockCount == 0 {
-			offloaded = 999 // full-offload sentinel when layer count unknown
-		}
-	}
-	var loopStart, loopEnd, loopCount uint32
-	if meta.Loop != nil && meta.Loop.IsLooped {
-		loopStart = meta.Loop.CoreStart
-		loopEnd = meta.Loop.CoreEnd
-		loopCount = meta.Loop.LoopCount
-	}
-	if s.LoopCount > 0 && loopCount > 0 {
-		loopCount = uint32(s.LoopCount)
-	}
-	est := instances.EstimateMemory(instances.EstimateInput{
-		Weights: m.SizeBytes - proj, DraftWeights: draftWeights, Projector: proj,
-		Layers: meta.BlockCount, KVHeads: meta.HeadCountKV,
-		HeadCountKVLayers: meta.HeadCountKVLayers,
-		HeadDim:           meta.HeadDim, ValueDim: meta.ValueDim,
-		HeadDimSWA: meta.HeadDimSWA, ValueDimSWA: meta.ValueDimSWA,
-		SlidingWindow: meta.SlidingWindow, SlidingWindowPattern: meta.SlidingWindowPattern,
-		SharedKVLayers: meta.SharedKVLayers, FullAttentionInterval: meta.FullAttentionInterval,
-		SSMStateSize: meta.SSMStateSize, SSMInnerSize: meta.SSMInnerSize,
-		EmbeddingLength: meta.EmbeddingLength,
-		LoopStart:       loopStart, LoopEnd: loopEnd, LoopCount: loopCount,
-		Ctx: s.ContextLength, ModelContext: m.ContextLength,
-		CacheK: s.CacheTypeK, CacheV: s.CacheTypeV,
-		Slots: s.Parallel, BatchSize: s.BatchSize, UBatchSize: s.UBatchSize,
-		GPUOffload: offload, OffloadedLayers: offloaded,
-		VRAM: vram, RAM: hw.RAMAvailable,
-		HasVision: meta.HasVision, HasAudio: meta.HasAudio,
-		NoMmproj: s.NoMmproj, NoMmprojOffload: s.NoMmprojOffload,
-		FlashAttention: s.FlashAttention,
-	})
+	est, _ := instances.EstimateModel(m, s, vram, ramAvail)
 	writeJSON(w, 200, est)
 }
 

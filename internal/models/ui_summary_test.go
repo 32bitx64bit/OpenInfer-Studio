@@ -43,3 +43,38 @@ func TestComputeUISummaryLoopedChat(t *testing.T) {
 		t.Fatalf("expected looped metadata with 48 effective layers and min build 12600: %#v", s)
 	}
 }
+
+func TestComputeUISummaryEngramQwen4(t *testing.T) {
+	meta, _ := json.Marshal(map[string]any{
+		"block_count": 40,
+		"engram": gguf.EngramInfo{
+			HasEngram:  true,
+			TensorName: "per_layer_token_embd.weight",
+			Pattern:    "per_layer_token_embd",
+			Bytes:      14 << 30,
+			Quant:      "Q8_0",
+		},
+	})
+	m := Model{
+		ID:           "qwen4",
+		Alias:        "Qwen4-35B-A3B",
+		PrimaryPath:  "/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf",
+		Architecture: "qwen4_moe",
+		Quantization: "Q4_K_M",
+		Modality:     "llm",
+		Metadata:     meta,
+	}
+	s := ComputeUISummary(m)
+	if !s.HasEngram || s.Engram == nil || s.Engram.Bytes != 14<<30 {
+		t.Fatalf("expected engram summary, got %#v", s)
+	}
+	foundEngram := false
+	for _, b := range s.Badges {
+		if b == "Engram" {
+			foundEngram = true
+		}
+	}
+	if !foundEngram {
+		t.Errorf("expected Engram badge in %v", s.Badges)
+	}
+}

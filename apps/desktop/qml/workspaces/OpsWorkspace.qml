@@ -610,6 +610,11 @@ Item {
                                         tone: AppTheme.loop
                                     }
                                     Tag {
+                                        visible: !!modelData.supports_engram_offload
+                                        text: "Engram ✓"
+                                        tone: AppTheme.info
+                                    }
+                                    Tag {
                                         visible: page.rtKind === "llama" && (modelData.build_number || 0) > 0 && !modelData.supports_looped
                                         text: "Legacy (< b12600)"
                                         tone: AppTheme.warning
